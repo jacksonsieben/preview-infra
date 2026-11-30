@@ -360,6 +360,13 @@
         state: directory
       register: legacy_root
 
+    - name: Make the unit and script folders
+      ansible.builtin.file:
+        path: "{{ legacy_root.path }}{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: [/etc/systemd/system, /usr/local/bin]
+
     - name: Write the foreign unit and script
       ansible.builtin.copy:
         dest: "{{ legacy_root.path }}{{ item.path }}"
