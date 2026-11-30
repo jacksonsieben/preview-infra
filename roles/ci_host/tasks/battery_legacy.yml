@@ -1,0 +1,45 @@
+---
+# Before T-311 the runner guard was installed as battery-guard. On ci-2 that
+# name already belongs to the host's own charge limiter (a Restart=always
+# service), so the guard is now runner-battery-guard. Here the old name is
+# migrated only when this playbook wrote it (its unit carries the
+# "Managed by Ansible (preview-infra)" header); anything else under that name
+# is left as it is: never written, stopped nor disabled.
+#
+# ci_host_battery_legacy_root prefixes the paths, for tests/ci_host_settings.yml.
+
+- name: Read the old battery-guard unit
+  ansible.builtin.slurp:
+    src: "{{ ci_host_battery_legacy_root }}/etc/systemd/system/battery-guard.service"
+  register: ci_host_battery_legacy_unit
+  failed_when: false
+  check_mode: false
+
+- name: Tell whether the old battery-guard is this playbook's
+  ansible.builtin.set_fact:
+    ci_host_battery_legacy_ours: >-
+      {{ 'content' in ci_host_battery_legacy_unit
+         and (ci_host_battery_legacy_unit.content | b64decode)
+             is search('Managed by Ansible \(preview-infra\)')
+         and (ci_host_battery_legacy_unit.content | b64decode)
+             is search('Stop the runners when the battery') }}
+
+- name: Stop and disable the old battery-guard timer (ours)
+  ansible.builtin.systemd_service:
+    name: battery-guard.timer
+    enabled: false
+    state: stopped
+  when: ci_host_battery_legacy_ours | bool
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Remove the old battery-guard files (ours)
+  ansible.builtin.file:
+    path: "{{ ci_host_battery_legacy_root }}{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/battery-guard.timer
+    - /etc/systemd/system/battery-guard.service
+    - /etc/battery-guard.env
+    - /usr/local/bin/battery-guard
+  when: ci_host_battery_legacy_ours | bool
+  notify: Reload systemd

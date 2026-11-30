@@ -1612,7 +1612,7 @@ the operator's decision.
 
 ### Battery guard
 
-`battery-guard.timer` reads `capacity` and `temp` in
+`runner-battery-guard.timer` reads `capacity` and `temp` in
 `/sys/class/power_supply/<ci_2_battery>/` every minute, read-only (the
 service sees `/sys` read-only, and never touches an existing battery or
 charging service). Above `ci_2_battery_max_temp` (42 °C), below
@@ -1620,7 +1620,15 @@ charging service). Above `ci_2_battery_max_temp` (42 °C), below
 stops the runners (`systemctl stop github-runner@*.service`) and posts once
 to ntfy. They stay stopped until you start them again
 (`sudo systemctl start github-runner@<instance>`) or rerun the playbook.
-`journalctl -u battery-guard` shows each reading that stopped them.
+`journalctl -u runner-battery-guard` shows each reading that stopped them.
+
+A charge manager the host already has is kept. On `ci-2`, `battery-guard`
+(script, `.service`) is the host's own limiter: a `Restart=always` service that
+caps the charge by cutting USB, for a device that is always plugged in. The
+playbook never writes, stops nor disables a `battery-guard` that is not its
+own (one without the `Managed by Ansible (preview-infra)` header); when it
+finds the guard it installed itself under that old name, it removes it in
+favour of `runner-battery-guard`.
 
 ### Kernel pin
 
@@ -1741,7 +1749,7 @@ tests/github_runner_job.py       github-runner-job against a fake GitHub API
 tests/ci_host_settings.yml       offline check of the remote host's sshd, ufw, memory-floor and update files, and of
                                  ci-2's Alpine branch: sshd, nftables rules, job probe, kernel pin, battery guard
 tests/memory_floor.py            how much memory memory-floor holds, and its ntfy warning, on a fake host
-tests/battery_guard.py           when battery-guard stops the runners and warns, on a fake battery
+tests/battery_guard.py           when runner-battery-guard stops the runners and warns, on a fake battery
 tests/preview_access.py          which requests preview-access lets through, with tokens signed by openssl
 tests/ci_previews_settings.yml   offline check of the remote host's preview routes, hosts, kept names and Traefik file
 tests/ci_previews_coolify.yml    the remote server's Coolify settings against a stand-in for docker

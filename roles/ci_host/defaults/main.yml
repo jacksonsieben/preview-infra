@@ -137,3 +137,5 @@ ci_host_battery: ""
 ci_host_battery_max_temp: 42
 ci_host_battery_min_capacity: 25
 ci_host_battery_interval: 60
+# Root the old battery-guard paths are read under (tests only).
+ci_host_battery_legacy_root: ""

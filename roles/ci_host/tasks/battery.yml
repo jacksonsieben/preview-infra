@@ -1,9 +1,11 @@
 ---
-# Battery guard (files/battery-guard): every ci_host_battery_interval seconds
+# Runner battery guard (files/runner-battery-guard): every ci_host_battery_interval seconds
 # it reads the battery's capacity and temperature, and stops the runners above
 # ci_host_battery_max_temp °C or below ci_host_battery_min_capacity %, with a
 # warning to the ntfy topic memory-floor uses. It never writes to
-# /sys/class/power_supply, and no battery or charging service is touched.
+# /sys/class/power_supply, and no battery or charging service is touched: a
+# battery-guard the host already has (ci-2's charge limiter) keeps its name
+# and keeps running (battery_legacy.yml).
 
 - name: Check the battery
   ansible.builtin.stat:
@@ -22,35 +24,38 @@
       (ls /sys/class/power_supply), or to "" on a host without one.
     quiet: true
 
-- name: Install battery-guard
+- name: Migrate the old battery-guard name, when it is ours
+  ansible.builtin.import_tasks: battery_legacy.yml
+
+- name: Install runner-battery-guard
   ansible.builtin.copy:
-    src: battery-guard
-    dest: /usr/local/bin/battery-guard
+    src: runner-battery-guard
+    dest: /usr/local/bin/runner-battery-guard
     mode: "0755"
 
 # The ntfy topic is the only secret: whoever knows it can read and post.
-- name: Write battery-guard's ntfy topic
+- name: Write runner-battery-guard's ntfy topic
   ansible.builtin.template:
-    src: battery-guard.env.j2
-    dest: /etc/battery-guard.env
+    src: runner-battery-guard.env.j2
+    dest: /etc/runner-battery-guard.env
     mode: "0600"
   no_log: true
   diff: false
 
-- name: Install the battery-guard service and timer
+- name: Install the runner-battery-guard service and timer
   ansible.builtin.template:
-    src: "battery-guard.{{ item }}.j2"
-    dest: /etc/systemd/system/battery-guard.{{ item }}
+    src: "runner-battery-guard.{{ item }}.j2"
+    dest: /etc/systemd/system/runner-battery-guard.{{ item }}
     mode: "0644"
   loop: [service, timer]
   notify: Reload systemd
 
-- name: Apply systemd changes before starting battery-guard
+- name: Apply systemd changes before starting runner-battery-guard
   ansible.builtin.meta: flush_handlers
 
-- name: Start the battery-guard timer
+- name: Start the runner-battery-guard timer
   ansible.builtin.systemd_service:
-    name: battery-guard.timer
+    name: runner-battery-guard.timer
     enabled: true
     state: started
   # A check run on a new host has not written the unit yet: reported as

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stop the GitHub Actions runners when the battery is too hot or too low.
 
-Run once a minute by battery-guard.timer. Reads capacity (percent) and temp
+Run once a minute by runner-battery-guard.timer. Reads capacity (percent) and temp
 (tenths of a degree Celsius) in BATTERY_GUARD_DIR, a directory of
 /sys/class/power_supply, and only reads it: it never writes there, and leaves
 any battery or charging service alone.
@@ -79,7 +79,7 @@ def settings(env):
         "min_capacity": float(env.get("BATTERY_GUARD_MIN_CAPACITY", "25")),
         "ntfy_url": env.get("BATTERY_GUARD_NTFY_URL", ""),
         "host": env.get("BATTERY_GUARD_HOST", "") or socket.gethostname(),
-        "state": env.get("BATTERY_GUARD_STATE", "/run/battery-guard/alerted"),
+        "state": env.get("BATTERY_GUARD_STATE", "/run/runner-battery-guard/alerted"),
         "stop": shlex.split(env.get("BATTERY_GUARD_STOP",
                                     "systemctl stop github-runner@*.service")),
     }
