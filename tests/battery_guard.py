@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""battery-guard: when it stops the runners, and when it warns.
+"""runner-battery-guard: when it stops the runners, and when it warns.
 
     python3 tests/battery_guard.py
 
-Loads roles/ci_host/files/battery-guard as it is installed. The battery is a
+Loads roles/ci_host/files/runner-battery-guard as it is installed. The battery is a
 directory of fake capacity and temp files, the stop command a Python one-liner
 that counts its runs, and the ntfy server a local HTTP server. Offline:
 nothing is stopped and nothing leaves the machine.
@@ -18,7 +18,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(ROOT, "roles/ci_host/files/battery-guard")
+SCRIPT = os.path.join(ROOT, "roles/ci_host/files/runner-battery-guard")
 
 # No __pycache__ next to the script the role installs.
 sys.dont_write_bytecode = True
@@ -174,4 +174,4 @@ if __name__ == "__main__":
     test_reading()
     test_check()
     test_read_only()
-    print("all battery-guard checks passed")
+    print("all runner-battery-guard checks passed")

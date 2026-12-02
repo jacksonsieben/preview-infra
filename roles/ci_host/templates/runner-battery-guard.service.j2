@@ -9,14 +9,14 @@ Description=Stop the runners when the battery is too hot or too low
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/battery-guard
-EnvironmentFile=/etc/battery-guard.env
+ExecStart=/usr/local/bin/runner-battery-guard
+EnvironmentFile=/etc/runner-battery-guard.env
 Environment=BATTERY_GUARD_DIR=/sys/class/power_supply/{{ ci_host_battery }}
 Environment=BATTERY_GUARD_MAX_TEMP={{ ci_host_battery_max_temp }}
 Environment=BATTERY_GUARD_MIN_CAPACITY={{ ci_host_battery_min_capacity }}
 Environment=BATTERY_GUARD_HOST={{ inventory_hostname }}
-Environment=BATTERY_GUARD_STATE=/run/battery-guard/alerted
-RuntimeDirectory=battery-guard
+Environment=BATTERY_GUARD_STATE=/run/runner-battery-guard/alerted
+RuntimeDirectory=runner-battery-guard
 RuntimeDirectoryPreserve=yes
 
 NoNewPrivileges=yes

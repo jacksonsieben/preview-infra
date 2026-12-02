@@ -333,7 +333,72 @@
       vars:
         ci_host_battery: battery
         ci_host_ntfy_topic: s3cret-topic
-        unit: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/battery-guard.service.j2') }}"
+        unit: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/runner-battery-guard.service.j2') }}"
         lines: "{{ unit.splitlines() }}"
-        timer: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/battery-guard.timer.j2') }}"
-        env: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/battery-guard.env.j2') }}"
+        timer: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/runner-battery-guard.timer.j2') }}"
+        env: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/runner-battery-guard.env.j2') }}"
+
+# A battery-guard the host already has (ci-2's charge limiter) is not the
+# playbook's: the migration of the old name leaves it byte for byte.
+- name: Foreign battery-guard is left alone
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../roles/ci_host/defaults/main.yml
+  vars:
+    foreign_unit: |
+      [Unit]
+      Description=Limit the battery charge
+
+      [Service]
+      ExecStart=/usr/local/bin/battery-guard
+      Restart=always
+  tasks:
+    - name: Make a host root with a foreign battery-guard
+      ansible.builtin.tempfile:
+        state: directory
+      register: legacy_root
+
+    - name: Make the unit and script folders
+      ansible.builtin.file:
+        path: "{{ legacy_root.path }}{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: [/etc/systemd/system, /usr/local/bin]
+
+    - name: Write the foreign unit and script
+      ansible.builtin.copy:
+        dest: "{{ legacy_root.path }}{{ item.path }}"
+        content: "{{ item.content }}"
+        mode: "0644"
+      loop:
+        - {path: /etc/systemd/system/battery-guard.service, content: "{{ foreign_unit }}"}
+        - {path: /usr/local/bin/battery-guard, content: "#!/bin/sh\necho limit\n"}
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Run the migration of the old name
+      ansible.builtin.include_tasks: ../roles/ci_host/tasks/battery_legacy.yml
+      vars:
+        ci_host_battery_legacy_root: "{{ legacy_root.path }}"
+
+    - name: Read the foreign files back
+      ansible.builtin.slurp:
+        src: "{{ legacy_root.path }}{{ item }}"
+      loop:
+        - /etc/systemd/system/battery-guard.service
+        - /usr/local/bin/battery-guard
+      register: after
+
+    - name: Check that they are unchanged
+      ansible.builtin.assert:
+        that:
+          - not (ci_host_battery_legacy_ours | bool)
+          - (after.results[0].content | b64decode) == foreign_unit
+          - (after.results[1].content | b64decode) == "#!/bin/sh\necho limit\n"
+
+    - name: Remove the host root
+      ansible.builtin.file:
+        path: "{{ legacy_root.path }}"
+        state: absent
