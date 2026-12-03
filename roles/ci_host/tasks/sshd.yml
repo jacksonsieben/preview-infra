@@ -46,8 +46,9 @@
 - name: Check that sshd takes keys only
   ansible.builtin.assert:
     that:
-      - "'passwordauthentication no' in ci_host_sshd_effective.stdout_lines"
-      - "'kbdinteractiveauthentication no' in ci_host_sshd_effective.stdout_lines"
+      # sshd -T prints keywords in lowercase on some builds, CamelCase on others
+      - "'passwordauthentication no' in ci_host_sshd_effective.stdout_lines | map('lower') | list"
+      - "'kbdinteractiveauthentication no' in ci_host_sshd_effective.stdout_lines | map('lower') | list"
     fail_msg: >-
       sshd on {{ inventory_hostname }} still takes passwords: does
       /etc/ssh/sshd_config include /etc/ssh/sshd_config.d/*.conf before it
