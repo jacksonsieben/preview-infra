@@ -97,8 +97,12 @@
   gather_facts: false
   vars:
     # The prefix of the job networks' bridges: the firewall (ci_host) and the
-    # runner's compose file (github_runner) must agree.
-    ci_2_job_bridge_prefix: ghr-
+    # runner's compose file (github_runner) must agree. Under `br-`, because
+    # postmarketOS's own `inet filter` forward chain (policy drop) forwards
+    # only `docker*`, `br-*`, `wlan*` and `usb*`: an accept in our table can't
+    # override that drop. `br-ghr-` + 8 hex digits is 15 characters, the
+    # kernel's limit; Docker's own `br-<hex>` names never contain `ghr`.
+    ci_2_job_bridge_prefix: br-ghr-
   pre_tasks:
     - name: Skip the second CI host without an address
       ansible.builtin.debug:

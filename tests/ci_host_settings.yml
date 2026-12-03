@@ -229,24 +229,24 @@
       vars:
         ansible_facts: "{{ alpine_facts }}"
         ci_host_lan_cidr: 192.168.1.0/24
-        ci_host_job_bridge_prefix: ghr-
+        ci_host_job_bridge_prefix: br-ghr-
         nft: "{{ lookup('ansible.builtin.template', '../roles/ci_host/templates/preview-infra.nft.j2') }}"
         rules: "{{ nft.splitlines() | map('trim') | reject('match', '#') | list }}"
         expected:
           - iifname "lo" accept
-          - iifname "ghr-*" ct state established,related accept
-          - iifname "ghr-*" drop
+          - iifname "br-ghr-*" ct state established,related accept
+          - iifname "br-ghr-*" drop
           - tcp dport 22 iifname "tailscale0" accept
           - tcp dport 22 iifname "usb0" ip saddr 172.16.42.0/24 accept
           - tcp dport 22 ip saddr 192.168.1.0/24 accept
           - tcp dport 22 drop
           - iifname "wlan0" oifname "docker*" ct state new drop
           - iifname "wlan0" oifname "br-*" ct state new drop
-          - iifname "wlan0" oifname "ghr-*" ct state new drop
-          - iifname "ghr-*" oifname "tailscale0" drop
-          - iifname "ghr-*" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } drop
-          - iifname "ghr-*" ip daddr 192.168.1.0/24 drop
-          - iifname "ghr-*" meta nfproto ipv6 drop
+          - iifname "wlan0" oifname "br-ghr-*" ct state new drop
+          - iifname "br-ghr-*" oifname "tailscale0" drop
+          - iifname "br-ghr-*" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } drop
+          - iifname "br-ghr-*" ip daddr 192.168.1.0/24 drop
+          - iifname "br-ghr-*" meta nfproto ipv6 drop
 
     - name: Check ci-2's firewall rules without a LAN, USB or job rules
       ansible.builtin.assert:

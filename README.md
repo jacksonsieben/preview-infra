@@ -1524,8 +1524,14 @@ and reloads sshd, never restarts it.
 
 ### What a job reaches
 
-A job's network is a bridge named `ghr-<8 hex digits>` (one per job,
-`github_runner_bridge_prefix`), so the same table holds rules for it:
+A job's network is a bridge named `br-ghr-<8 hex digits>` (one per job,
+`github_runner_bridge_prefix`), so the same table holds rules for it. The
+name stays under `br-` because postmarketOS ships its own `inet filter` table
+whose forward chain drops everything but `docker*`, `br-*`, `wlan*`, `usb*`
+and replies; that table is the distribution's and stays as shipped, and an
+accept in ours can't undo its drop. `ghr` holds letters no Docker network id
+has, so the rules below never touch Docker's own `br-<hex>` bridges, and the
+name is 15 characters, the kernel's limit:
 
 | A job's container to | |
 | --- | --- |
@@ -1539,7 +1545,7 @@ A job's network is a bridge named `ghr-<8 hex digits>` (one per job,
 
 Since the LAN's resolver is out of reach, jobs resolve names through
 `ci_2_runner_dns` (public resolvers). After loading the rules, the playbook
-proves them: a `busybox` container on a `ghr-probe` network must fetch
+proves them: a `busybox` container on a `br-ghr-probe` network must fetch
 `http://example.com/` and must time out on the gateway, the host's LAN and
 tailnet addresses, Tailscale's resolver and the metadata address. The run
 fails otherwise. `ci-1`'s preview isolation is unchanged.
