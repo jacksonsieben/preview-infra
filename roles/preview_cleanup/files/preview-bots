@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""preview-bots: stop the PR previews of bots (Dependabot) unless asked for.
+
+    preview-bots --label <label> <author>...
+
+Coolify deploys a preview for every pull request of the repository, whoever
+opened it: its webhook does not look at the author or the labels. This runs
+every minute on the host of Coolify (preview-bots.timer), for every app it
+manages, on this host and on ci-1 alike:
+
+  1. Coolify lists its previews that are not stopped, with each app's
+     repository and a token of its GitHub App (through tinker, so no other
+     token is needed);
+  2. GitHub says who opened each PR and its labels;
+  3. the previews of a PR opened by one of <author>, still open and without
+     <label>, are stopped on the server they run on (docker stop of the
+     containers Coolify labelled coolify.applicationId and
+     coolify.pullRequestId), through Coolify's own SSH access.
+
+The preview stays listed in Coolify. Add <label> to the PR, then *Redeploy*
+it in Coolify (or push to the PR): it then keeps running. Removing the label
+lets the next run stop it again. A push of the bot to a PR without the label
+deploys it again, and it is stopped again within a minute.
+
+Nothing is stopped when GitHub can't be asked: the run reports it and fails.
+The token is never printed. journalctl -u preview-bots shows what it stopped.
+"""
+import argparse
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+MARK = "preview-bots:"
+
+# Previews that are not stopped, with the repository and GitHub App of their
+# application, and a token per GitHub App. Only reads.
+LIST_PHP = r"""
+$out = ['previews' => [], 'tokens' => [], 'errors' => []];
+foreach (App\Models\ApplicationPreview::with('application')->get() as $p) {
+    $a = $p->application;
+    if (! $a || ! ($a->source instanceof App\Models\GithubApp) || $a->source->is_public) { continue; }
+    if (str_starts_with((string) $p->status, 'exited')) { continue; }
+    $s = $a->source;
+    $key = 'source-' . $s->id;
+    if (! array_key_exists($key, $out['tokens'])) {
+        try { $out['tokens'][$key] = generateGithubInstallationToken($s); }
+        catch (\Throwable $e) { $out['tokens'][$key] = null; $out['errors'][] = 'GitHub App ' . $s->name . ': ' . $e->getMessage(); }
+    }
+    $out['previews'][] = ['application' => (int) $a->id, 'name' => $a->name,
+        'repo' => $a->git_repository, 'pr' => (int) $p->pull_request_id,
+        'api' => $s->api_url, 'source' => $key];
+}
+echo 'preview-bots:' . json_encode($out) . PHP_EOL;
+"""
+
+# Stops the containers of each [application id, PR number] of STOP on the
+# server of the application. Only whole numbers get into the command.
+STOP_PHP = r"""
+foreach (json_decode('STOP', true) as [$id, $pr]) {
+    $a = App\Models\Application::find((int) $id);
+    if (! $a) { continue; }
+    $filter = '--filter label=coolify.applicationId=' . (int) $id . ' --filter label=coolify.pullRequestId=' . (int) $pr;
+    $done = instant_remote_process(["docker ps --quiet $filter | xargs -r docker stop"], $a->destination->server, false);
+    echo 'preview-bots:' . json_encode([(int) $id, (int) $pr, trim((string) $done)]) . PHP_EOL;
+}
+"""
+
+
+def tinker(code):
+    """Runs PHP in Coolify; returns the lines it printed after MARK."""
+    result = subprocess.run(
+        ["docker", "exec", "coolify", "php", "/var/www/html/artisan", "tinker", "--execute", code],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit(f"preview-bots: Coolify's tinker failed ({result.returncode}): {result.stderr.strip()[-500:]}")
+    return [json.loads(line[len(MARK):]) for line in result.stdout.splitlines() if line.startswith(MARK)]
+
+
+def pull_request(api, repo, number, token):
+    """GitHub's pull request, as a dict."""
+    request = urllib.request.Request(
+        f"{api.rstrip('/')}/repos/{repo}/pulls/{number}",
+        headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "preview-bots"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def to_stop(pr, authors, label):
+    """Whether a preview of this pull request is stopped."""
+    login = ((pr.get("user") or {}).get("login") or "").lower()
+    labels = {(item.get("name") or "").lower() for item in pr.get("labels") or []}
+    return pr.get("state") == "open" and login in authors and label.lower() not in labels
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Stop the PR previews of bots unless the PR has the label.")
+    parser.add_argument("--label", required=True)
+    parser.add_argument("authors", nargs="+")
+    args = parser.parse_args()
+    authors = {author.lower() for author in args.authors}
+
+    listed = tinker(LIST_PHP)
+    if len(listed) != 1:
+        sys.exit("preview-bots: Coolify did not list its previews")
+    listed = listed[0]
+    failed = list(listed.get("errors") or [])
+    # PHP encodes an empty array as [].
+    tokens = listed.get("tokens") or {}
+    stop = []
+    for preview in listed.get("previews") or []:
+        what = f"PR {preview['pr']} of {preview['repo']} (application {preview['name']})"
+        token = tokens.get(preview["source"])
+        if not token:
+            failed.append(f"{what}: no token for its GitHub App")
+            continue
+        try:
+            pr = pull_request(preview["api"], preview["repo"], preview["pr"], token)
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            failed.append(f"{what}: GitHub: {error}")
+            continue
+        if to_stop(pr, authors, args.label):
+            print(f"stopping the preview of {what}: opened by {pr['user']['login']}, "
+                  f"without the label {args.label}", flush=True)
+            stop.append([int(preview["application"]), int(preview["pr"])])
+
+    if stop:
+        for application, number, stopped in tinker(STOP_PHP.replace("STOP", json.dumps(stop))):
+            print(f"application {application}, PR {number}: stopped {', '.join(stopped.split()) or 'nothing'}", flush=True)
+    for message in failed:
+        print(f"preview-bots: {message}", file=sys.stderr, flush=True)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

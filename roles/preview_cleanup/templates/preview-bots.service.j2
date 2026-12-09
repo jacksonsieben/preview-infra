@@ -1,0 +1,10 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+[Unit]
+Description=Stop the PR previews of {{ preview_bots_authors | join(', ') }} without the label {{ preview_bots_label }}
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/preview-bots --label {{ preview_bots_label | quote }}{% for author in preview_bots_authors %} {{ author | quote }}{% endfor %}
+

@@ -590,7 +590,8 @@ the battery guard stops the runners and warns.
 Traefik file of the previews on `ci-1`, `ansible-playbook
 tests/ci_previews_coolify.yml` that their Coolify settings go to `ci-1`'s
 server, and `python3 tests/preview_limit.py` which previews `preview-limit`
-stops. `ansible-playbook tests/proxy_dns01.yml` checks Traefik's DNS-01
+stops. `python3 tests/preview_bots.py` checks which previews `preview-bots`
+stops, against stand-ins for Coolify and GitHub. `ansible-playbook tests/proxy_dns01.yml` checks Traefik's DNS-01
 settings against a stand-in for `docker`, and `ansible-playbook
 tests/proxy_dns01_check.yml --check` that check mode reads the compose file
 and calls nothing. The *Checks* workflow
@@ -636,6 +637,36 @@ After that:
 - A new push does not update the preview: press *Redeploy* on it.
 - Closing or merging the PR still removes the preview.
 - The preview's address is listed on that page.
+
+### Bot pull requests
+
+Dependabot's PRs get no preview of their own: nobody opens them in a browser.
+Coolify can't tell them apart (its webhook deploys every PR of the
+repository, whoever opened it, and ignores labels and comments), so the
+`preview_cleanup` role installs `preview-bots` on the preview host. Every
+minute it asks Coolify for the previews that run, here and on `ci-1`, asks
+GitHub (with Coolify's GitHub App, no other token) who opened each PR, and
+stops the previews of PRs opened by `dependabot[bot]` that don't have the
+`preview` label. Coolify still builds them; they run for a minute at most.
+
+**To get the preview of one of those PRs:**
+
+1. On GitHub, add the label `preview` to the PR (create it the first time:
+   *Labels → New label*, `preview`).
+2. In Coolify: the application → *Preview Deployments* → *Redeploy* on that PR
+   (or wait for the next push to it).
+3. The preview starts and stays up: `preview-bots` leaves a PR with the label
+   alone. Removing the label stops it again within a minute.
+
+```yaml
+preview_bots_authors: ["dependabot[bot]", "renovate[bot]"]  # [] : every PR keeps its preview
+preview_bots_label: preview
+```
+
+`journalctl -u preview-bots` lists what it stopped, and a run that couldn't ask
+GitHub or Coolify fails (`systemctl status preview-bots`) without stopping the
+previews it couldn't check. A stopped preview stays listed in Coolify until
+the PR closes, as before.
 
 ## Security
 
@@ -1347,6 +1378,8 @@ What is still open, and why:
   `preview-limit.timer` checks every minute and stops those deployed
   longest ago; a push to their PR, or *Redeploy* in Coolify, starts them
   again (`journalctl -u preview-limit` lists what it stopped).
+- **Bots:** Dependabot's previews here are stopped too, by `preview-bots` on
+  the preview host ([Bot pull requests](#bot-pull-requests)).
 - **Builds:** one at a time on `ci-1` (`ci_previews_concurrent_builds`),
   queued in Coolify. A build has no memory limit of its own.
 - **Cleanup:** when a PR closes, Coolify removes its preview and its volume.
@@ -1736,7 +1769,8 @@ roles/cloudflare_tunnel/         tunnel + routes + DNS via API, cloudflared in D
                                  Cloudflare Access for the other zones (tasks/access.yml)
 roles/preview_access/            Traefik checks the Access token of the other zones itself (preview-access,
                                  a forward-auth service on Coolify's network)
-roles/preview_cleanup/           daily removal of unused Coolify images, Coolify cleanup mode
+roles/preview_cleanup/           daily removal of unused Coolify images, Coolify cleanup mode,
+                                 preview-bots (Dependabot's previews stopped unless labelled)
 roles/coolify_apps/              the applications in coolify_apps, through Coolify's API,
                                  and the environment variables of every app (tasks/env.yml)
 roles/github_runner/             optional GitHub Actions runners for private repositories, one container per job
@@ -1760,6 +1794,7 @@ tests/preview_access.py          which requests preview-access lets through, wit
 tests/ci_previews_settings.yml   offline check of the remote host's preview routes, hosts, kept names and Traefik file
 tests/ci_previews_coolify.yml    the remote server's Coolify settings against a stand-in for docker
 tests/preview_limit.py           which previews preview-limit stops, against a stand-in for docker
+tests/preview_bots.py            which bot previews preview-bots stops, against stand-ins for Coolify and GitHub
 tests/proxy_dns01.yml            Traefik's certificates through DNS-01 in Coolify's proxy configuration, against a stand-in for docker
 .github/workflows/checks.yml     the syntax check and the tests above, on every pull request
 ```

@@ -1,0 +1,66 @@
+---
+# preview-bots (README, Bot pull requests): Coolify deploys a preview for
+# every PR, whoever opened it, so the PRs of preview_bots_authors get theirs
+# stopped unless they carry preview_bots_label. It goes through the Coolify on
+# this host, which reaches every server it deploys to (ci-1 included). An
+# empty preview_bots_authors takes it down.
+- name: Check the bot preview settings
+  ansible.builtin.assert:
+    that:
+      - preview_bots_label is string
+      - preview_bots_label | length > 0
+      - preview_bots_authors | select('string') | list | length == preview_bots_authors | length
+    fail_msg: >-
+      preview_bots_label must be a label name and preview_bots_authors a list
+      of GitHub logins (README, Bot pull requests).
+    quiet: true
+
+- name: Stop the previews of bots
+  when: preview_bots_authors | length > 0
+  block:
+    - name: Install preview-bots
+      ansible.builtin.copy:
+        src: preview-bots
+        dest: /usr/local/bin/preview-bots
+        mode: "0755"
+
+    - name: Install the preview-bots service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop:
+        - preview-bots.service
+        - preview-bots.timer
+      notify: Reload systemd
+
+    - name: Apply systemd changes before enabling the preview-bots timer
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the preview-bots timer
+      ansible.builtin.systemd_service:
+        name: preview-bots.timer
+        enabled: true
+        state: started
+      # A check run on a new host has not written the unit yet.
+      ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Take preview-bots down
+  when: preview_bots_authors | length == 0
+  block:
+    - name: Stop the preview-bots timer
+      ansible.builtin.systemd_service:
+        name: preview-bots.timer
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove preview-bots
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/preview-bots.timer
+        - /etc/systemd/system/preview-bots.service
+        - /usr/local/bin/preview-bots
+      notify: Reload systemd
