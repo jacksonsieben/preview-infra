@@ -21,3 +21,9 @@ coolify_cleanup_threshold_on_shared_host: 95
 # sets it for that server (roles/ci_previews, coolify.yml).
 preview_cleanup_coolify_settings: true
 coolify_server_php: 'App\Models\Server::find(0)'
+
+# preview-bots (README, Bot pull requests): the previews of PRs opened by
+# these GitHub logins are stopped within a minute, unless the PR has the label
+# preview_bots_label. Empty: every PR keeps its preview, as before.
+preview_bots_authors: ["dependabot[bot]"]
+preview_bots_label: preview

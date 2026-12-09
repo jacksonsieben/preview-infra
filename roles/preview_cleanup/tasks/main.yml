@@ -30,3 +30,9 @@
 - name: Set Coolify's own Docker cleanup for this host
   ansible.builtin.include_tasks: coolify_settings.yml
   when: preview_cleanup_coolify_settings | bool
+
+# Only where Coolify runs: ci-1 has none, the preview host's Coolify reaches
+# its previews there.
+- name: Stop the previews of bots
+  ansible.builtin.include_tasks: bots.yml
+  when: preview_cleanup_coolify_settings | bool
