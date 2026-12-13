@@ -1,0 +1,19 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+#
+# The nightly dump of Rahvo's Postgres, encrypted with age (README, Rahvo
+# backup on web-1). On failure, rahvo-backup-alert@ posts to ntfy.
+[Unit]
+Description=Encrypted dump of Rahvo's Postgres
+Requires=docker.service
+After=docker.service
+OnFailure=rahvo-backup-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rahvo-backup dump
+EnvironmentFile={{ rahvo_backup_env_file }}
+TimeoutStartSec=1h
+# Never compete with the app on a 1 GB host.
+Nice=10
+IOSchedulingClass=idle
+UMask=0077

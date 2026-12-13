@@ -1,0 +1,12 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+[Unit]
+Description=Nightly dump of Rahvo's Postgres
+
+[Timer]
+OnCalendar={{ rahvo_backup_schedule }}
+# Catch up after the machine was off at the scheduled time.
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

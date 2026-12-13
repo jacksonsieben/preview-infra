@@ -165,3 +165,22 @@
         github_runner_docker: "{{ ci_2_runner_docker }}"
         github_runner_bridge_prefix: "{{ ci_2_job_bridge_prefix }}"
         github_runner_dns: "{{ ci_2_runner_dns }}"
+
+# Rahvo's Postgres backup on web-1 (README, Rahvo backup on web-1): a nightly
+# dump encrypted with age, a weekly restore test and a warning on ntfy. Off
+# (no connection at all) until rahvo_backup_enabled is true. The `web` group
+# and web-1's base come with the web host (#61); until then this play matches
+# no host. Run it alone with --limit web.
+- name: Rahvo backup
+  hosts: web
+  become: true
+  gather_facts: false
+  pre_tasks:
+    - name: Stop here while the backup is off
+      ansible.builtin.meta: end_host
+      when: not (rahvo_backup_enabled | bool)
+
+    - name: Gather facts
+      ansible.builtin.setup:
+  roles:
+    - rahvo_backup

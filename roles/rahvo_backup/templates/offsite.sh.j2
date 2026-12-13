@@ -1,0 +1,6 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+# rahvo_backup_offsite: run by rahvo-backup after each nightly dump, with
+# RAHVO_BACKUP_FILE (the new dump) and RAHVO_BACKUP_DIR set. A non-zero exit
+# fails the dump's unit, which warns on ntfy; the dump stays on this host.
+set -eu
+{{ rahvo_backup_offsite }}

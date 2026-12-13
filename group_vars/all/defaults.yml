@@ -460,3 +460,55 @@ ci_previews_max: 3
 
 # Builds at once on ci-1 (Coolify's Concurrent Builds for that server).
 ci_previews_concurrent_builds: 1
+
+# ---------------------------------------------------------------------------
+# Rahvo backup on web-1 (README, Rahvo backup on web-1)
+#
+# The Postgres of Rahvo (the Coolify Database rahvo-db on web-1, a host of the
+# `web` group) is dumped every night by a systemd timer on web-1 itself, never
+# by Coolify's scheduler (that runs on the preview host). Each dump is
+# encrypted with age to public keys only: the private key stays with the
+# operator, so web-1 can't read its own backups. A weekly test restores a
+# fresh dump into a throwaway Postgres; a failed dump or test posts to ntfy.
+# Off for every host until turned on.
+# ---------------------------------------------------------------------------
+rahvo_backup_enabled: false
+
+# The Postgres container: the UUID of rahvo-db in Coolify (its page, or
+# `docker ps` on web-1). Required when turned on.
+rahvo_backup_container: ""
+
+# The age public keys (age1...) the dumps are encrypted to: the operator's,
+# and optionally a second one kept offline. Public, but they go in local.yml
+# with the rest of the host's settings. Required when turned on.
+rahvo_backup_age_recipients: []
+
+# Where the dumps are kept on web-1: nightly/ by the timer, pre-deploy/ by
+# Coolify's Pre-deployment command (the `/backups` volume of the app rahvo).
+rahvo_backup_dir: /var/backups/rahvo
+
+# web-1's clock is UTC: 05:30 is 02:30 in Brasília, before ci_host's reboot
+# window. The restore test runs once a week, after that night's dump.
+rahvo_backup_schedule: "*-*-* 05:30"
+rahvo_backup_restore_schedule: "Sun *-*-* 06:15"
+
+# Local retention: nightly dumps for this many days, and the newest this many
+# pre-deploy dumps. The newest of each is never deleted.
+rahvo_backup_keep_days: 7
+rahvo_backup_keep_predeploy: 5
+
+# The restore test fails when the newest nightly dump is older than this.
+rahvo_backup_max_age_hours: 30
+
+# The off-machine copy: pending (README, Off-site copy). A shell command run
+# after each nightly dump, with RAHVO_BACKUP_FILE (the new dump) and
+# RAHVO_BACKUP_DIR in its environment; a non-zero exit is a failure (ntfy).
+# Empty: the dumps stay on web-1 only. Its tool goes in
+# rahvo_backup_extra_packages, and its credentials in a file you put on web-1
+# yourself (the playbook never reads them).
+rahvo_backup_offsite: ""
+rahvo_backup_extra_packages: []
+
+# Failures go to ntfy: by default the topic of the CI hosts' warnings.
+rahvo_backup_ntfy_url: "{{ ci_host_ntfy_url }}"
+rahvo_backup_ntfy_topic: "{{ ci_host_ntfy_topic }}"

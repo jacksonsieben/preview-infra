@@ -1,0 +1,12 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+#
+# Started by OnFailure= of rahvo-backup and rahvo-backup-restore-test: posts
+# the failed unit and its last lines to ntfy (empty topic: the journal only).
+[Unit]
+Description=Warn that %i failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rahvo-backup alert %i
+EnvironmentFile={{ rahvo_backup_env_file }}
+TimeoutStartSec=1min

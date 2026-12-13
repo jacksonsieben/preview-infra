@@ -1682,6 +1682,159 @@ the line by hand, upgrade, reboot, and rerun the playbook to pin the new one.
 SSH still works from the LAN and over USB networking (`ci_2_lan_cidr`,
 `ci_2_usb_cidr`). Bring Tailscale back by hand from there.
 
+## Rahvo backup on web-1
+
+Rahvo's Postgres is the Coolify *Database* `rahvo-db` on `web-1` (the `web`
+group, #61). The `rahvo_backup` role backs it up from `web-1` itself, with
+systemd: Coolify's own scheduled backups run from the preview host, and a
+backup must not depend on that host being on.
+
+- **Every night** (`rahvo_backup_schedule`, 05:30 UTC): `rahvo-backup.timer`
+  runs `pg_dump --format=custom` inside the `rahvo-db` container, as the
+  database's own user over its local socket (no password on the host). The
+  dump is encrypted with [age](https://age-encryption.org) to your public
+  key(s) as it streams, so no plain dump ever touches the disk, and lands in
+  `/var/backups/rahvo/nightly/rahvo-<UTC time>.dump.age` (root only).
+- **Before each deploy**: Coolify's *Pre-deployment command* dumps from the
+  running `rahvo` container into its `/backups` volume, which is
+  `/var/backups/rahvo/pre-deploy` on `web-1` (below, by hand in Coolify).
+- **Local retention**: nightly dumps for `rahvo_backup_keep_days` (7), and
+  the newest `rahvo_backup_keep_predeploy` (5) pre-deploy dumps. The newest
+  of each is never deleted, however old.
+- **Every week** (`rahvo_backup_restore_schedule`, Sunday 06:15 UTC):
+  `rahvo-backup-restore-test.timer` checks that the newest nightly dump is
+  less than `rahvo_backup_max_age_hours` (30) old and is an age file, then
+  restores a fresh dump into a throwaway Postgres of the same image (no
+  network, 256 MB, removed with its volume afterwards). It must restore as
+  many tables as the live database has, and more than none.
+- **Alerts**: when the dump, the off-site copy or the restore test fails
+  (including a timeout or a kill), systemd starts `rahvo-backup-alert@`,
+  which posts the unit and its last log lines to ntfy
+  (`rahvo_backup_ntfy_topic`, by default `ci_host_ntfy_topic`).
+
+The private key is never on `web-1`: the host can't read its own backups. So
+the weekly test restores a fresh dump rather than the encrypted file. Restore
+from an encrypted file yourself every now and then
+([Restore](#restore-from-a-dump)).
+
+### Set it up
+
+1. On your own machine: `age-keygen -o rahvo-backup.key`. It prints the
+   public key (`age1…`). Keep the file in your password manager, never in
+   git and never on `web-1`. Optionally make a second key and keep it
+   offline (paper, another safe): losing every private key loses every
+   backup.
+2. In Coolify, open the Database `rahvo-db`: its UUID is in the URL and in
+   `docker ps` on `web-1` (the container's name).
+3. In `group_vars/all/local.yml`:
+
+   ```yaml
+   rahvo_backup_enabled: true
+   rahvo_backup_container: <rahvo-db UUID>
+   rahvo_backup_age_recipients:
+     - age1...    # step 1
+   ```
+
+4. Preview, then apply: `ansible-playbook site.yml --limit web --check --diff`,
+   then `ansible-playbook site.yml --limit web`. While `rahvo_backup_enabled`
+   is false, the play ends before it connects to `web-1`.
+5. On `web-1`, a first dump and a first test:
+
+   ```sh
+   sudo systemctl start rahvo-backup && sudo ls -l /var/backups/rahvo/nightly
+   sudo systemctl start rahvo-backup-restore-test
+   journalctl -u rahvo-backup -u rahvo-backup-restore-test -n 20 --no-pager
+   systemctl list-timers 'rahvo-backup*'
+   ```
+
+   Expected: one `rahvo-<UTC time>.dump.age`, `restore test: ok, … N tables,
+   as live`, and both timers scheduled.
+
+To turn it off later: `sudo systemctl disable --now rahvo-backup.timer
+rahvo-backup-restore-test.timer` on `web-1`. The dumps already there stay.
+
+### Before each deploy, in Coolify
+
+Done by hand, once, on the application `rahvo`:
+
+1. *Persistent Storage* → *+ Add* → *Directory Mount*: source
+   `/var/backups/rahvo/pre-deploy`, destination `/backups`. The role makes
+   that folder writable by any user of the container (mode `1733`) but
+   readable only by root on the host.
+2. *Environment Variables*: `BACKUP_AGE_RECIPIENT` = your `age1…` public key
+   (not a secret).
+3. *General* → *Pre-deployment command*: a command of the Rahvo image that
+   dumps `$DATABASE_URL` with `pg_dump --format=custom`, pipes it through
+   `age -r "$BACKUP_AGE_RECIPIENT"` to
+   `/backups/pre-deploy-<UTC time>.dump.age`, writes no plain dump, and exits
+   non-zero when any step fails. So the image needs `pg_dump` (the same major
+   version as `rahvo-db`, or newer) and `age`, which is a task in the Rahvo
+   repository. In POSIX `sh` without `pipefail`, a failing `pg_dump` would go
+   unnoticed: use `bash` or BusyBox `ash` with `set -euo pipefail`.
+
+Coolify runs that command in the running container, before it starts the new
+one; when it fails, the deploy stops and the old version stays. The very first
+deploy has no running container, so it has no pre-deploy dump. The nightly
+run deletes the pre-deploy dumps beyond the newest five.
+
+### Restore from a dump
+
+On your own machine, with the private key (step 1). The plain dump stays on
+your machine:
+
+```sh
+ssh <user>@<web-1> 'sudo cat /var/backups/rahvo/nightly/rahvo-<time>.dump.age' > rahvo-<time>.dump.age
+age -d -i rahvo-backup.key rahvo-<time>.dump.age > rahvo.dump
+pg_restore --list rahvo.dump | head    # it opens: the table of contents
+```
+
+To put it back into `rahvo-db` (stop the app `rahvo` in Coolify first;
+`--clean` drops what is there):
+
+```sh
+age -d -i rahvo-backup.key rahvo-<time>.dump.age \
+  | ssh <user>@<web-1> 'sudo docker exec -i <rahvo-db UUID> sh -c "pg_restore -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" --clean --if-exists --no-owner"'
+```
+
+### Off-site copy
+
+**Pending: the destination, and how much data loss is acceptable, are still
+your decision.** Until then every dump stays on `web-1` only, besides Oracle's
+own backup of its boot volume. A dump every night means up to a day of data
+lost if the volume is lost; the pre-deploy dumps cover deploys only.
+
+The destination is pluggable: `rahvo_backup_offsite` is a shell command the
+nightly dump runs after each dump, with `RAHVO_BACKUP_FILE` (the new file) and
+`RAHVO_BACKUP_DIR` (`/var/backups/rahvo`) set. A non-zero exit warns on ntfy,
+and the dump stays on `web-1`. Its tool goes in `rahvo_backup_extra_packages`.
+Its credentials go in a file you put on `web-1` yourself (root, mode 0600); the
+playbook never reads them. With [rclone](https://rclone.org), for example:
+
+```yaml
+rahvo_backup_extra_packages: [rclone]
+rahvo_backup_offsite: >-
+  rclone --config /etc/rahvo-backup/rclone.conf
+  copy "$RAHVO_BACKUP_DIR" offsite:<bucket>/rahvo --include '*.dump.age'
+```
+
+All three options below speak S3, so the command stays the same and only
+`rclone.conf` changes. The files are already encrypted, so the provider sees
+only ciphertext. Prices are as of December 2026; check before you choose.
+
+| | Cloudflare R2 | Backblaze B2 | Oracle Object Storage |
+|---|---|---|---|
+| Free | 10 GB-month of Standard storage, 1M writes and 10M reads a month | the first 10 GB | Always Free tier (check its storage quota on Oracle's Free Tier page) |
+| Download (restore) | free | free up to 3× the stored data a month | the first 10 TB a month free |
+| Immutability | bucket locks | Object Lock, at no extra cost | retention rules |
+| Account | the Cloudflare account the zone is on already | a new account | the Oracle account `web-1` is on |
+| Endpoint | `https://<account id>.r2.cloudflarestorage.com` | `https://s3.<region>.backblazeb2.com` | `https://<namespace>.compat.objectstorage.<region>.oraclecloud.com` |
+| Key | an R2 API token scoped to the bucket | an application key scoped to the bucket | a Customer Secret Key of a user limited to the bucket |
+
+What to weigh: a copy in the same Oracle account as `web-1` is lost with that
+account. A key that can only write (no delete), or a bucket with object lock,
+keeps the copies safe even if `web-1` is broken into. And a retention rule in
+the bucket does the deletes, which keeps `web-1`'s key write-only.
+
 ## Retiring a runner
 
 A runner whose repository no longer sends it jobs still waits for one, with
@@ -1758,7 +1911,8 @@ redirects it to HTTPS.
 ```
 site.yml                         playbook: coolify, tailscale_dashboard, cloudflare_tunnel, preview_access, preview_cleanup, coolify_apps,
                                  github_runner, ci_previews (coolify.yml); then ci_host, github_runner and ci_previews on the
-                                 remote host; then ci_host and github_runner on the second CI host (ci_2)
+                                 remote host; then ci_host and github_runner on the second CI host (ci_2); then
+                                 rahvo_backup on web-1 (web), only while rahvo_backup_enabled is true
 inventory/hosts.yml              which machine is the preview host, the remote host (ci) and the second CI host (ci_2)
 group_vars/all/defaults.yml      every setting and its default
 group_vars/all/local.yml         your settings (not in git; template: local.example.yml)
@@ -1778,6 +1932,8 @@ roles/ci_host/                   remote host base: ufw (tailnet only, DOCKER-USE
                                  memory-floor (never idle for Oracle), the previews' network isolation (nftables), Docker;
                                  on Alpine (ci-2): its own nftables table, the job isolation and its probe, kernel pin,
                                  Docker check, battery guard
+roles/rahvo_backup/              Rahvo's Postgres on web-1: nightly dump encrypted with age, local retention, pluggable
+                                 off-site copy, weekly restore test, ntfy on failure (files/rahvo-backup)
 roles/ci_previews/               PR previews on the remote host: Coolify's login, networks, its own tunnel, preview-access,
                                  preview-limit; and the remote server's settings in the preview host's Coolify (coolify.yml)
 tests/tunnel_routes.yml          offline check of the tunnel routes and DNS names
@@ -1796,5 +1952,8 @@ tests/ci_previews_coolify.yml    the remote server's Coolify settings against a 
 tests/preview_limit.py           which previews preview-limit stops, against a stand-in for docker
 tests/preview_bots.py            which bot previews preview-bots stops, against stand-ins for Coolify and GitHub
 tests/proxy_dns01.yml            Traefik's certificates through DNS-01 in Coolify's proxy configuration, against a stand-in for docker
+tests/rahvo_backup.py            rahvo-backup's dumps, retention, off-site hook, restore test and ntfy warning, against stand-ins
+                                 for docker and age
+tests/rahvo_backup_settings.yml  offline check of rahvo_backup's settings checks, files and units, and of its play in site.yml
 .github/workflows/checks.yml     the syntax check and the tests above, on every pull request
 ```
