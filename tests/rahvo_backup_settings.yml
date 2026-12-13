@@ -142,6 +142,6 @@
           - play.pre_tasks[0]['ansible.builtin.meta'] == 'end_host'
           - play.pre_tasks[0].when == 'not (rahvo_backup_enabled | bool)'
           - play.roles == ['rahvo_backup']
-        fail_msg: "{{ play }}"
+        fail_msg: "{{ play | to_json }}"
       vars:
         play: "{{ lookup('ansible.builtin.file', '../site.yml') | from_yaml | selectattr('name', 'eq', 'Rahvo backup') | first }}"
