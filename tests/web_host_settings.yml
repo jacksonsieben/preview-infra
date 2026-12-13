@@ -60,7 +60,7 @@
       ansible.builtin.assert:
         that:
           - web_host_access_zone.zone == 'rahvo.app'
-          - web_host_access_zone.name == 'preview-infra: web-1 (rahvo.app)'
+          - "web_host_access_zone.name == 'preview-infra: web-1 (rahvo.app)'"
           - web_host_access_zone.destinations == ['rahvo.app']
           - web_host_access_zone.access_emails == ['you@example.com']
           - web_host_taken_zones | sort == ['example.com', 'example.dev', 'example.org']
