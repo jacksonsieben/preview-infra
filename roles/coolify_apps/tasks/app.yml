@@ -3,7 +3,8 @@
 # (and `name`, when given) and only the fields that differ are changed. One with
 # `image` runs that image (README, Deploy on release) and is found by `name`.
 # One with `server` is the app on ci-1 for its PR previews (README, Previews on
-# ci-1): made by hand once, corrected here, never created.
+# ci-1), or an image app on web-1 (README, Web host (web-1)): made by hand
+# once, corrected here, never created.
 #
 # With coolify_apps_plan (apps_plan.yml) every write below is left out, and
 # what it would send is printed instead.
@@ -76,7 +77,7 @@
       {{ {'limits_cpus': coolify_app.cpus | default(ci_previews_cpus) | string,
           'limits_memory': coolify_app.memory | default(ci_previews_memory) | string,
           'limits_memory_swap': coolify_app.memory | default(ci_previews_memory) | string}
-         if coolify_app.server is defined else {} }}
+         if coolify_app.server | default('') == ci_previews_coolify_server else {} }}
     coolify_app_settings_wanted:
       is_auto_deploy_enabled: "{{ coolify_app.auto_deploy | bool }}"
       is_preview_deployments_enabled: "{{ coolify_app.previews | bool }}"
@@ -106,15 +107,17 @@
       if coolify_app.image is defined else '' }}.
     quiet: true
 
-# The app on ci-1 is made by hand (README, Previews on ci-1); a run that can't
-# find it stops. The plan prints what a run would create, and goes on.
-- name: "Check that the app on ci-1 for {{ coolify_app.repo }} is in Coolify"
+# An app on another server is made by hand (README, Previews on ci-1, and
+# Web host (web-1)); a run that can't find it stops. The plan prints what a
+# run would create, and goes on.
+- name: "Check that the app on {{ coolify_app.server | default('') }} for {{ coolify_app.repo }} is in Coolify"
   ansible.builtin.assert:
     that: coolify_app_matches | length == 1
     fail_msg: >-
       Coolify has no application '{{ coolify_app.name }}' for {{ coolify_app.repo }}.
-      Create it by hand on {{ coolify_app.server }} first (README, Previews on
-      ci-1), then rerun: the playbook corrects it from there.
+      Create it by hand on {{ coolify_app.server }} first (README, {{ 'Web host
+      (web-1)' if coolify_app.server == web_host_coolify_server else 'Previews
+      on ci-1' }}), then rerun: the playbook corrects it from there.
     quiet: true
   when:
     - coolify_app.server is defined

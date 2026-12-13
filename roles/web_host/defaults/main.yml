@@ -1,0 +1,36 @@
+---
+# The settings you would change are in group_vars/all/defaults.yml, section
+# "Web host (web-1)". These follow from them.
+
+web_host_cloudflare_api: https://api.cloudflare.com/client/v4
+
+# Pin a tag (e.g. cloudflare/cloudflared:2026.9.1) for reproducible rebuilds.
+web_host_cloudflared_image: cloudflare/cloudflared:latest
+web_host_cloudflared_dir: /opt/cloudflared
+
+# The hosts, lowercase, as Cloudflare stores them.
+web_host_host_names: "{{ web_host_hostnames | map('lower') | unique | list }}"
+
+# web-1's tunnel routes: each host to Coolify's Traefik there, which listens
+# on 127.0.0.1:80 only (roles/coolify_server) and routes by Host header.
+# Anything else gets 404 from cloudflared. Targets use 127.0.0.1, not
+# localhost: cloudflared tries ::1 first.
+web_host_ingress: >-
+  {{ web_host_host_names | map('community.general.dict_kv', 'hostname')
+     | map('combine', {'service': 'http://127.0.0.1:80'}) | list
+     + [{'service': 'http_status:404'}] }}
+
+# The Access application in front of them (roles/cloudflare_tunnel,
+# access.yml), and its policy, by this name.
+web_host_access_zone:
+  zone: "{{ web_host_zone | lower }}"
+  name: "preview-infra: {{ web_host_coolify_server }} ({{ web_host_zone | lower }})"
+  destinations: "{{ web_host_host_names }}"
+  access_emails: "{{ web_host_access_emails }}"
+
+# The zones the preview host and ci-1 already publish: web-1's must be none
+# of them.
+web_host_taken_zones: >-
+  {{ ([domain] + preview_zones | map(attribute='zone') | list
+      + (ci_previews_zones if ci_previews_enabled | bool else []))
+     | map('lower') | unique | list }}

@@ -1,0 +1,50 @@
+---
+# On the server: let the preview host's Coolify in, as root, with its key,
+# from the preview host's tailnet address only (README, Previews on ci-1 and
+# Web host (web-1)). The server is added to Coolify by hand; its settings
+# there are set from the preview host (tasks/coolify.yml).
+
+- name: "Check the settings of {{ coolify_server_name }} in Coolify"
+  ansible.builtin.assert:
+    that:
+      - coolify_server_name is match('^[A-Za-z0-9._-]+$')
+      - coolify_server_coolify_address is match('^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}$')
+      - coolify_server_coolify_key | trim is match('^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/]+=*( .*)?$')
+    fail_msg: >-
+      {{ inventory_hostname }} in Coolify needs its name there
+      ('{{ coolify_server_name }}'), the preview host's tailnet IPv4
+      (`tailscale ip -4` there, read '{{ coolify_server_coolify_address }}')
+      and the public key of its private key in Coolify.
+    quiet: true
+
+# The key line limits itself to the preview host's address too.
+- name: Let Coolify's key in as root
+  ansible.builtin.lineinfile:
+    path: /root/.ssh/authorized_keys
+    regexp: ' {{ coolify_server_marker | regex_escape }}$'
+    line: "{{ coolify_server_key_line }}"
+    create: true
+    mode: "0600"
+
+# read-only: command -v prints a path.
+- name: Find sshd
+  ansible.builtin.shell:
+    cmd: PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v sshd
+  register: coolify_server_sshd
+  check_mode: false
+  changed_when: false
+
+# ci_host's drop-in says PermitRootLogin no for everyone. A Match block runs
+# to the end of the file, so it goes at the end of the main sshd_config,
+# after every global setting (as on the preview host, roles/coolify,
+# host_access.yml). AllowUsers (tailnet addresses) still applies.
+- name: Allow root logins with a key from the preview host
+  ansible.builtin.blockinfile:
+    path: /etc/ssh/sshd_config
+    marker: "# {mark} {{ coolify_server_marker }}"
+    insertafter: EOF
+    block: |
+      Match User root Address {{ coolify_server_coolify_address }}/32
+          PermitRootLogin prohibit-password
+    validate: "{{ coolify_server_sshd.stdout }} -t -f %s"
+  notify: Reload sshd for Coolify

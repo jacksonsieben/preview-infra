@@ -37,6 +37,7 @@ PROBES = {
     "Check that the public zones reach ci-1 and nothing but previews",
     "Check that Traefik refuses the protected zones without a token",
     "Check that Traefik refuses the tailnet-only zones through Cloudflare",
+    "Check that web-1's hosts ask for a login",
 }
 
 # Included only from coolify_apps' "Configure the applications" block, which

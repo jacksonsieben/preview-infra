@@ -1,0 +1,6 @@
+---
+- name: Restart web-1's cloudflared
+  ansible.builtin.command:
+    cmd: docker compose up -d --force-recreate
+    chdir: "{{ web_host_cloudflared_dir }}"
+  changed_when: true
