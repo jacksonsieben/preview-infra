@@ -17,7 +17,6 @@
     - ../group_vars/all/defaults.yml
     - ../roles/rahvo_backup/defaults/main.yml
   vars:
-    inventory_hostname: web-1
     key: "age1{{ 'q' * 58 }}"
     good:
       rahvo_backup_container: x8k2m4p6q8r0s2t4v6w8y0z2
@@ -64,7 +63,7 @@
       ansible.builtin.assert:
         that:
           - rahvo_backup_checks_passed | default([]) == []
-        fail_msg: "Passed the checks: {{ rahvo_backup_checks_passed }}"
+        fail_msg: "Passed the checks: {{ rahvo_backup_checks_passed | default([]) }}"
 
     - name: Check the settings file
       ansible.builtin.assert:
@@ -73,7 +72,7 @@
           - "'RAHVO_BACKUP_DIR=/var/backups/rahvo' in lines"
           - "'RAHVO_BACKUP_RECIPIENTS=/etc/rahvo-backup/recipients.txt' in lines"
           - "'RAHVO_BACKUP_OFFSITE=/etc/rahvo-backup/offsite.sh' in lines"
-          - "'RAHVO_BACKUP_HOST=web-1' in lines"
+          - "('RAHVO_BACKUP_HOST=' ~ inventory_hostname) in lines"
           - "('RAHVO_BACKUP_NTFY_URL=' ~ item.expected) in lines"
         fail_msg: "{{ env_file }}"
       vars:
