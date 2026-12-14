@@ -1,0 +1,22 @@
+---
+# The settings you would change are in group_vars/all/defaults.yml, section
+# "Rahvo backup on web-1". These follow from them.
+
+rahvo_backup_config_dir: /etc/rahvo-backup
+rahvo_backup_recipients_file: "{{ rahvo_backup_config_dir }}/recipients.txt"
+rahvo_backup_env_file: "{{ rahvo_backup_config_dir }}/rahvo-backup.env"
+
+# age encrypts; the off-site tool, once chosen, goes in
+# rahvo_backup_extra_packages.
+rahvo_backup_packages: [age]
+
+# The restore test's throwaway Postgres: its memory limit, and how long it may
+# take to start.
+rahvo_backup_restore_memory: 256m
+rahvo_backup_restore_wait: 120
+
+# The off-site command's time limit, in seconds.
+rahvo_backup_offsite_timeout: 1800
+
+# rahvo_backup_offsite, as a script the dump runs (absent while it is empty).
+rahvo_backup_offsite_file: "{{ rahvo_backup_config_dir }}/offsite.sh"

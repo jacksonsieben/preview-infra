@@ -1,0 +1,22 @@
+---
+# One wrong setting of tests/rahvo_backup_settings.yml: the checks must fail
+# on it.
+- name: "Check {{ case.why }}"
+  block:
+    - name: "Run the checks on {{ case.why }}"
+      ansible.builtin.include_role:
+        name: rahvo_backup
+        tasks_from: checks
+      vars:
+        rahvo_backup_container: "{{ case.set.rahvo_backup_container | default(good.rahvo_backup_container) }}"
+        rahvo_backup_age_recipients: "{{ case.set.rahvo_backup_age_recipients | default(good.rahvo_backup_age_recipients) }}"
+        rahvo_backup_keep_days: "{{ case.set.rahvo_backup_keep_days | default(7) }}"
+        rahvo_backup_dir: "{{ case.set.rahvo_backup_dir | default('/var/backups/rahvo') }}"
+
+    - name: "Remember that {{ case.why }} passed"
+      ansible.builtin.set_fact:
+        rahvo_backup_checks_passed: "{{ rahvo_backup_checks_passed | default([]) + [case.why] }}"
+  rescue:
+    - name: "Report that {{ case.why }} stops the run"
+      ansible.builtin.debug:
+        msg: "ok: {{ case.why }} stops the run"

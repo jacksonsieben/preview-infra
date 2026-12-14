@@ -1,0 +1,11 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+[Unit]
+Description=Weekly restore test of Rahvo's Postgres dump
+
+[Timer]
+OnCalendar={{ rahvo_backup_restore_schedule }}
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

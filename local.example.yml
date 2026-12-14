@@ -185,3 +185,15 @@ coolify_apps:
 #     healthcheck_path: /health
 #     server: web-1                # web_host_coolify_server
 #     domains: [rahvo.app]         # from web_host_hostnames
+
+# Rahvo's Postgres backup on web-1 (README, Rahvo backup on web-1): the UUID
+# of rahvo-db in Coolify and your age public key (`age-keygen -o key.txt` on
+# your own machine; the key file never goes to web-1). Failures warn on
+# ci_host_ntfy_topic. The off-site copy is pending (README, Off-site copy).
+# rahvo_backup_enabled: true
+# rahvo_backup_container: <rahvo-db UUID>
+# rahvo_backup_age_recipients:
+#   - age1...                    # yours
+#   - age1...                    # optional: a second key, kept offline
+# rahvo_backup_offsite: rclone copy "$RAHVO_BACKUP_FILE" offsite:<bucket>/nightly/
+# rahvo_backup_extra_packages: [rclone]

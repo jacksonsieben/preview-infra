@@ -1,0 +1,91 @@
+---
+# Rahvo's Postgres on web-1 (README, Rahvo backup on web-1): a nightly dump
+# encrypted with age, by a systemd timer on this host (Coolify's scheduler
+# runs on the preview host), a weekly restore test, and a warning on ntfy when
+# either fails. The off-machine copy is a pluggable command (pending).
+
+- name: Check the backup settings
+  ansible.builtin.include_tasks: checks.yml
+
+- name: Install age
+  ansible.builtin.apt:
+    name: "{{ rahvo_backup_packages + rahvo_backup_extra_packages }}"
+    state: present
+
+- name: Create the backup folders
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ rahvo_backup_config_dir }}", mode: "0700" }
+    - { path: "{{ rahvo_backup_dir }}", mode: "0711" }
+    - { path: "{{ rahvo_backup_dir }}/nightly", mode: "0700" }
+    # Coolify's Pre-deployment command writes here from inside the app's
+    # container, as whatever user the image runs as: it may create files, but
+    # never list or read anyone else's (sticky, write and search only).
+    - { path: "{{ rahvo_backup_dir }}/pre-deploy", mode: "1733" }
+
+- name: Install rahvo-backup
+  ansible.builtin.copy:
+    src: rahvo-backup
+    dest: /usr/local/bin/rahvo-backup
+    mode: "0755"
+
+- name: Write the age recipients
+  ansible.builtin.template:
+    src: recipients.txt.j2
+    dest: "{{ rahvo_backup_recipients_file }}"
+    mode: "0644"
+
+# The ntfy topic is the only secret: whoever knows it can read and post.
+- name: Write rahvo-backup's settings
+  ansible.builtin.template:
+    src: rahvo-backup.env.j2
+    dest: "{{ rahvo_backup_env_file }}"
+    mode: "0600"
+  no_log: true
+  diff: false
+
+- name: Write the off-site command
+  ansible.builtin.template:
+    src: offsite.sh.j2
+    dest: "{{ rahvo_backup_offsite_file }}"
+    mode: "0700"
+  when: rahvo_backup_offsite | length > 0
+
+- name: Remove the off-site command
+  ansible.builtin.file:
+    path: "{{ rahvo_backup_offsite_file }}"
+    state: absent
+  when: rahvo_backup_offsite | length == 0
+
+- name: Install the backup services and timers
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop:
+    - rahvo-backup.service
+    - rahvo-backup.timer
+    - rahvo-backup-restore-test.service
+    - rahvo-backup-restore-test.timer
+    - rahvo-backup-alert@.service
+  notify: Reload systemd
+
+- name: Apply systemd changes before enabling the timers
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the backup timers
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - rahvo-backup.timer
+    - rahvo-backup-restore-test.timer
+  # A check run on a new host has not written the units yet: reported as
+  # ignored. A real run fails as before.
+  ignore_errors: "{{ ansible_check_mode }}"

@@ -69,3 +69,7 @@ jobs:
         run: ansible-playbook tests/proxy_dns01.yml
       - name: Traefik certificates through DNS-01, in check mode
         run: ansible-playbook tests/proxy_dns01_check.yml --check
+      - name: Rahvo backup script
+        run: python3 tests/rahvo_backup.py
+      - name: Rahvo backup settings
+        run: ansible-playbook tests/rahvo_backup_settings.yml

@@ -1,0 +1,19 @@
+---
+# The settings rahvo-backup needs, before anything changes on the host. Also
+# run by tests/rahvo_backup_settings.yml.
+
+- name: Check the backup settings
+  ansible.builtin.assert:
+    that:
+      - rahvo_backup_container | length > 0
+      - rahvo_backup_container is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+      - rahvo_backup_age_recipients | length > 0
+      - rahvo_backup_age_recipients | reject('match', '^age1[0-9a-z]{58}$') | list == []
+      - rahvo_backup_keep_days | int >= 1
+      - rahvo_backup_keep_predeploy | int >= 1
+      - rahvo_backup_dir is match('^/[^ ]+$')
+    fail_msg: >-
+      Set rahvo_backup_container (the UUID of rahvo-db in Coolify) and
+      rahvo_backup_age_recipients (age1... public keys, never a private key)
+      in group_vars/all/local.yml (README, Rahvo backup on web-1).
+    quiet: true

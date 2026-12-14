@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Back up Rahvo's Postgres on web-1, test the restore, and warn on failure.
+
+    rahvo-backup dump           # the nightly dump (rahvo-backup.timer)
+    rahvo-backup restore-test   # the weekly restore test (rahvo-backup-restore-test.timer)
+    rahvo-backup alert <unit>   # posts to ntfy: OnFailure= of both services
+
+dump: `pg_dump -Fc` runs inside the Postgres container Coolify manages
+(RAHVO_BACKUP_CONTAINER), as the database's own user over its local socket, so
+no password lives on the host. The stream is encrypted with age to the public
+keys in RAHVO_BACKUP_RECIPIENTS before it touches the disk, and lands in
+RAHVO_BACKUP_DIR/nightly as rahvo-<UTC time>.dump.age. Nightly dumps older
+than RAHVO_BACKUP_KEEP_DAYS are deleted, and the pre-deploy dumps Coolify
+writes to RAHVO_BACKUP_DIR/pre-deploy beyond the newest
+RAHVO_BACKUP_KEEP_PREDEPLOY; the newest of each is never deleted. Then the
+shell script RAHVO_BACKUP_OFFSITE, if it exists, runs with RAHVO_BACKUP_FILE
+and RAHVO_BACKUP_DIR in its environment: the off-machine copy, pluggable.
+
+restore-test: the private key is only with the operator, so the host can't
+open its own dumps. It checks that the newest nightly dump is recent and an
+age file, then streams a fresh dump into a throwaway Postgres container of the
+same image (no network, no volume kept) and compares the number of tables.
+
+Any failure exits non-zero: systemd then starts rahvo-backup-alert@, which
+posts to RAHVO_BACKUP_NTFY_URL (empty: the journal only).
+"""
+import datetime
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+NAME = re.compile(r"^rahvo-(\d{8}T\d{6}Z)\.dump\.age$")
+PART = ".part"
+AGE_MAGIC = b"age-encryption.org/v1\n"
+PGDMP_MAGIC = b"PGDMP"
+CHUNK = 1024 * 1024
+SCRATCH = "rahvo-restore-test"
+TABLES_SQL = (
+    "select count(*) from information_schema.tables "
+    "where table_type = 'BASE TABLE' "
+    "and table_schema not in ('pg_catalog', 'information_schema')"
+)
+
+
+class Failure(Exception):
+    """A step failed: its message goes to the journal and to ntfy."""
+
+
+def env(name, default=None):
+    value = os.environ.get(name, "")
+    if value:
+        return value
+    if default is None:
+        raise Failure(f"{name} is not set (/etc/rahvo-backup/rahvo-backup.env)")
+    return default
+
+
+def docker():
+    return os.environ.get("RAHVO_BACKUP_DOCKER", "docker")
+
+
+def stamp(now):
+    return now.strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_stamp(text):
+    return datetime.datetime.strptime(text, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+def nightly_to_delete(names, now, keep_days):
+    """The nightly dumps older than keep_days, never the newest one.
+
+    Only names this script writes count; anything else in the folder is left
+    alone. The age comes from the name, not the file's mtime, which a copy
+    or a restore from elsewhere could change.
+    """
+    dated = sorted((parse_stamp(m.group(1)), n) for n in names if (m := NAME.match(n)))
+    limit = now - datetime.timedelta(days=keep_days)
+    return [n for when, n in dated[:-1] if when < limit]
+
+
+def predeploy_to_delete(entries, keep):
+    """Beyond the newest `keep` pre-deploy dumps (by mtime), never the newest.
+
+    `entries` are (name, mtime). Coolify's Pre-deployment command names them,
+    so only *.dump.age counts and the order comes from the mtime.
+    """
+    dumps = sorted((e for e in entries if e[0].endswith(".dump.age")), key=lambda e: e[1], reverse=True)
+    return [name for name, _ in dumps[max(1, keep):]]
+
+
+def newest_nightly(names):
+    dated = sorted((m.group(1), n) for n in names if (m := NAME.match(n)))
+    return dated[-1][1] if dated else None
+
+
+def lock():
+    """One run at a time: the restore test waits for a dump in progress."""
+    path = os.environ.get("RAHVO_BACKUP_LOCK", "/run/rahvo-backup.lock")
+    handle = open(path, "w")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def pg_dump(container):
+    """pg_dump of the container's database, as its own user, on stdout."""
+    return subprocess.Popen(
+        [docker(), "exec", container, "sh", "-c",
+         'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom'],
+        stdout=subprocess.PIPE,
+    )
+
+
+def pump(source, sink):
+    """Copy source to sink; the byte count. The first bytes must be pg_dump's."""
+    first = source.read(len(PGDMP_MAGIC))
+    if first != PGDMP_MAGIC:
+        raise Failure("pg_dump wrote no custom-format dump (empty or not PGDMP)")
+    sink.write(first)
+    total = len(first)
+    while chunk := source.read(CHUNK):
+        sink.write(chunk)
+        total += len(chunk)
+    sink.close()
+    return total
+
+
+def finish(proc, what, timeout=60):
+    """Wait for proc; a non-zero exit is a Failure."""
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise Failure(f"{what} did not finish")
+    if code != 0:
+        raise Failure(f"{what} exited with {code}")
+
+
+def stream(dumper, consumer, what):
+    """pg_dump into consumer's stdin, then both must exit 0; the byte count."""
+    try:
+        size = pump(dumper.stdout, consumer.stdin)
+    except BrokenPipeError:
+        raise Failure(f"{what} stopped reading the dump")
+    except Failure:
+        # Nothing came out: pg_dump's own exit says more, when it failed.
+        finish(dumper, "pg_dump")
+        raise
+    finally:
+        dumper.stdout.close()
+        if not consumer.stdin.closed:
+            try:
+                consumer.stdin.close()
+            except BrokenPipeError:
+                pass
+    finish(dumper, "pg_dump", timeout=600)
+    finish(consumer, what, timeout=600)
+    return size
+
+
+def encrypt_dump(container, recipients, path):
+    """pg_dump | age into path, synced to disk; the plaintext byte count."""
+    with open(path, "wb") as out:
+        age = subprocess.Popen([os.environ.get("RAHVO_BACKUP_AGE", "age"), "--encrypt", "-R", recipients],
+                               stdin=subprocess.PIPE, stdout=out)
+        size = stream(pg_dump(container), age, "age")
+        out.flush()
+        os.fsync(out.fileno())
+    with open(path, "rb") as check:
+        if check.read(len(AGE_MAGIC)) != AGE_MAGIC:
+            raise Failure("age wrote no age file")
+    return size
+
+
+def dump():
+    container = env("RAHVO_BACKUP_CONTAINER")
+    recipients = env("RAHVO_BACKUP_RECIPIENTS", "/etc/rahvo-backup/recipients.txt")
+    base = env("RAHVO_BACKUP_DIR", "/var/backups/rahvo")
+    keep_days = int(env("RAHVO_BACKUP_KEEP_DAYS", "7"))
+    keep_predeploy = int(env("RAHVO_BACKUP_KEEP_PREDEPLOY", "5"))
+    nightly = os.path.join(base, "nightly")
+    os.makedirs(nightly, mode=0o700, exist_ok=True)
+
+    # Left by a run that died halfway: never a complete dump.
+    for name in os.listdir(nightly):
+        if name.endswith(PART):
+            os.unlink(os.path.join(nightly, name))
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    final = os.path.join(nightly, f"rahvo-{stamp(now)}.dump.age")
+    part = final + PART
+    os.umask(0o077)
+    try:
+        size = encrypt_dump(container, recipients, part)
+        os.rename(part, final)
+    finally:
+        if os.path.exists(part):
+            os.unlink(part)
+    print(f"dump: {final}, {size} bytes before encryption, {os.path.getsize(final)} after")
+
+    for name in nightly_to_delete(os.listdir(nightly), now, keep_days):
+        os.unlink(os.path.join(nightly, name))
+        print(f"deleted {name} (nightly, older than {keep_days} days)")
+    pre = os.path.join(base, "pre-deploy")
+    if os.path.isdir(pre):
+        entries = [(n, os.path.getmtime(os.path.join(pre, n))) for n in os.listdir(pre)]
+        for name in predeploy_to_delete(entries, keep_predeploy):
+            os.unlink(os.path.join(pre, name))
+            print(f"deleted {name} (pre-deploy, beyond the newest {keep_predeploy})")
+
+    offsite(final, base)
+
+
+def offsite(path, base):
+    """The off-machine copy: the script at RAHVO_BACKUP_OFFSITE, if it exists.
+
+    The playbook writes it from rahvo_backup_offsite (README, Off-site copy),
+    and removes it while that is empty.
+    """
+    script = os.environ.get("RAHVO_BACKUP_OFFSITE", "")
+    if not script or not os.path.exists(script):
+        print("offsite: none set, the dump stays on this host only")
+        return
+    timeout = int(env("RAHVO_BACKUP_OFFSITE_TIMEOUT", "1800"))
+    child_env = dict(os.environ, RAHVO_BACKUP_FILE=path, RAHVO_BACKUP_DIR=base)
+    try:
+        result = subprocess.run(["sh", script], env=child_env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Failure(f"offsite copy did not finish in {timeout} s; the dump is kept here")
+    if result.returncode != 0:
+        raise Failure(f"offsite copy exited with {result.returncode}; the dump is kept here")
+    print("offsite: done")
+
+
+def run(args, what, **kwargs):
+    result = subprocess.run(args, capture_output=True, text=True, **kwargs)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or [""]
+        raise Failure(f"{what} failed ({result.returncode}): {detail[0]}")
+    return result.stdout.strip()
+
+
+def check_newest(base, max_age_hours, now):
+    """The newest nightly dump is recent and starts as an age file."""
+    nightly = os.path.join(base, "nightly")
+    names = os.listdir(nightly) if os.path.isdir(nightly) else []
+    newest = newest_nightly(names)
+    if newest is None:
+        raise Failure(f"no nightly dump in {nightly}")
+    age_hours = (now - parse_stamp(NAME.match(newest).group(1))).total_seconds() / 3600
+    if age_hours > max_age_hours:
+        raise Failure(f"the newest nightly dump, {newest}, is {age_hours:.0f} h old (more than {max_age_hours})")
+    with open(os.path.join(nightly, newest), "rb") as f:
+        if f.read(len(AGE_MAGIC)) != AGE_MAGIC:
+            raise Failure(f"{newest} is not an age file")
+    return newest
+
+
+def wait_ready(seconds):
+    """Until the scratch server listens on TCP: the image's init server doesn't."""
+    deadline = time.monotonic() + seconds
+    while True:
+        ready = subprocess.run([docker(), "exec", SCRATCH, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"])
+        if ready.returncode == 0:
+            return
+        if time.monotonic() > deadline:
+            raise Failure(f"the scratch Postgres was not ready in {seconds} s")
+        time.sleep(2)
+
+
+def remove_scratch():
+    """The scratch container and its anonymous data volume, if any."""
+    subprocess.run([docker(), "rm", "--force", "--volumes", SCRATCH], capture_output=True)
+
+
+def restore_test():
+    container = env("RAHVO_BACKUP_CONTAINER")
+    base = env("RAHVO_BACKUP_DIR", "/var/backups/rahvo")
+    max_age = float(env("RAHVO_BACKUP_MAX_AGE_HOURS", "30"))
+    memory = env("RAHVO_BACKUP_RESTORE_MEMORY", "256m")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    newest = check_newest(base, max_age, now)
+    print(f"newest nightly dump: {newest}")
+
+    image = run([docker(), "inspect", "--format", "{{.Config.Image}}", container], "docker inspect")
+    live_tables = int(run(
+        [docker(), "exec", container, "sh", "-c",
+         f'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "{TABLES_SQL}"'],
+        "counting the live tables"))
+    if live_tables == 0:
+        raise Failure("the live database has no tables")
+
+    remove_scratch()
+    run([docker(), "run", "--detach", "--rm", "--name", SCRATCH, "--network", "none",
+         "--memory", memory, "--env", "POSTGRES_HOST_AUTH_METHOD=trust", image],
+        "starting the scratch Postgres")
+    try:
+        wait_ready(int(env("RAHVO_BACKUP_RESTORE_WAIT", "120")))
+        psql = [docker(), "exec", "-i", SCRATCH, "psql", "-h", "127.0.0.1", "-U", "postgres", "-At"]
+        run(psql + ["-c", "create database restore_test"], "creating the scratch database")
+        restorer = subprocess.Popen(
+            [docker(), "exec", "-i", SCRATCH, "pg_restore", "-h", "127.0.0.1", "-U", "postgres",
+             "--no-owner", "--no-privileges", "--exit-on-error", "-d", "restore_test"],
+            stdin=subprocess.PIPE)
+        size = stream(pg_dump(container), restorer, "pg_restore")
+        restored = int(run(psql + ["-d", "restore_test", "-c", TABLES_SQL], "counting the restored tables"))
+    finally:
+        remove_scratch()
+    if restored != live_tables:
+        raise Failure(f"restored {restored} tables, the live database has {live_tables}")
+    print(f"restore test: ok, {size} bytes restored, {restored} tables, as live")
+
+
+def alert(unit):
+    url = os.environ.get("RAHVO_BACKUP_NTFY_URL", "")
+    host = os.environ.get("RAHVO_BACKUP_HOST", "web-1")
+    lines = subprocess.run(
+        ["journalctl", "--unit", unit, "--lines", "5", "--no-pager", "--output", "cat"],
+        capture_output=True, text=True).stdout.strip()
+    message = f"{unit} failed on {host}.\n{lines}".strip()
+    print(message)
+    if not url:
+        return
+    request = urllib.request.Request(url, data=message.encode(), method="POST", headers={
+        "Title": f"{host}: Rahvo backup failed",
+        "Priority": "high",
+        "Tags": "warning",
+    })
+    with urllib.request.urlopen(request, timeout=20):
+        pass
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "alert" and len(argv) == 3:
+        alert(argv[2])
+        return 0
+    if len(argv) != 2 or argv[1] not in ("dump", "restore-test"):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    if shutil.which(docker()) is None:
+        print(f"{docker()} not found", file=sys.stderr)
+        return 1
+    held = lock()
+    try:
+        dump() if argv[1] == "dump" else restore_test()
+    except Failure as e:
+        print(f"{argv[1]}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        held.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

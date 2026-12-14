@@ -1,0 +1,6 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+# The age public keys the dumps of rahvo-backup are encrypted to. The private
+# keys are never on this host.
+{% for recipient in rahvo_backup_age_recipients %}
+{{ recipient }}
+{% endfor %}

@@ -1,0 +1,20 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+#
+# The weekly restore test: the newest nightly dump is recent and an age file,
+# and a fresh dump restores into a throwaway Postgres with as many tables as
+# the live one (README, Rahvo backup on web-1). On failure,
+# rahvo-backup-alert@ posts to ntfy.
+[Unit]
+Description=Restore test of Rahvo's Postgres dump
+Requires=docker.service
+After=docker.service
+OnFailure=rahvo-backup-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rahvo-backup restore-test
+EnvironmentFile={{ rahvo_backup_env_file }}
+TimeoutStartSec=1h
+Nice=10
+IOSchedulingClass=idle
+UMask=0077

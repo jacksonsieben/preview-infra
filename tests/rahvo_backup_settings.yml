@@ -1,0 +1,147 @@
+---
+# The rahvo_backup role's settings and files: the checks that stop a run
+# before anything changes, the settings file (ntfy URL), the recipients file,
+# the units and timers, and the play that keeps web-1 untouched while the
+# backup is off. Offline: nothing reaches a host, and
+# group_vars/all/local.yml is not read.
+#
+#   ansible-playbook tests/rahvo_backup_settings.yml
+#
+# Task vars stand in for local.yml; they win over the defaults of vars_files.
+
+- name: Rahvo backup settings
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/defaults.yml
+    - ../roles/rahvo_backup/defaults/main.yml
+  vars:
+    key: "age1{{ 'q' * 58 }}"
+    good:
+      rahvo_backup_container: x8k2m4p6q8r0s2t4v6w8y0z2
+      rahvo_backup_age_recipients: ["{{ key }}"]
+  tasks:
+    - name: Check that the backup is off by default
+      ansible.builtin.assert:
+        that:
+          - not (rahvo_backup_enabled | bool)
+          - rahvo_backup_container == ''
+          - rahvo_backup_age_recipients == []
+          - rahvo_backup_offsite == ''
+
+    - name: Run the checks on good settings
+      ansible.builtin.include_role:
+        name: rahvo_backup
+        tasks_from: checks
+      vars:
+        rahvo_backup_container: "{{ good.rahvo_backup_container }}"
+        rahvo_backup_age_recipients: "{{ good.rahvo_backup_age_recipients }}"
+
+    - name: Run the checks on wrong settings
+      ansible.builtin.include_tasks: rahvo_backup_wrong.yml
+      loop:
+        - why: no container
+          set: { rahvo_backup_container: "" }
+        - why: a container name with a space
+          set: { rahvo_backup_container: "rahvo db" }
+        - why: no recipient
+          set: { rahvo_backup_age_recipients: [] }
+        - why: a private key as recipient
+          set: { rahvo_backup_age_recipients: ["AGE-SECRET-KEY-1{{ 'Q' * 58 }}"] }
+        - why: a truncated public key
+          set: { rahvo_backup_age_recipients: ["age1qqqq"] }
+        - why: zero days kept
+          set: { rahvo_backup_keep_days: 0 }
+        - why: a relative backup folder
+          set: { rahvo_backup_dir: backups }
+      loop_control:
+        loop_var: case
+        label: "{{ case.why }}"
+
+    - name: Check that every wrong setting stopped the run
+      ansible.builtin.assert:
+        that:
+          - rahvo_backup_checks_passed | default([]) == []
+        fail_msg: "Passed the checks: {{ rahvo_backup_checks_passed | default([]) }}"
+
+    - name: Check the settings file
+      ansible.builtin.assert:
+        that:
+          - "'RAHVO_BACKUP_CONTAINER=x8k2m4p6q8r0s2t4v6w8y0z2' in lines"
+          - "'RAHVO_BACKUP_DIR=/var/backups/rahvo' in lines"
+          - "'RAHVO_BACKUP_RECIPIENTS=/etc/rahvo-backup/recipients.txt' in lines"
+          - "'RAHVO_BACKUP_OFFSITE=/etc/rahvo-backup/offsite.sh' in lines"
+          - "('RAHVO_BACKUP_HOST=' ~ inventory_hostname) in lines"
+          - "('RAHVO_BACKUP_NTFY_URL=' ~ item.expected) in lines"
+        fail_msg: "{{ env_file }}"
+      vars:
+        rahvo_backup_container: "{{ good.rahvo_backup_container }}"
+        rahvo_backup_ntfy_topic: "{{ item.topic }}"
+        rahvo_backup_ntfy_url: "{{ item.url }}"
+        env_file: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup.env.j2') }}"
+        lines: "{{ env_file.splitlines() }}"
+      loop:
+        - { topic: "", url: https://ntfy.sh, expected: "" }
+        - { topic: abc, url: https://ntfy.sh, expected: https://ntfy.sh/abc }
+        - { topic: abc, url: "https://ntfy.example/", expected: "https://ntfy.example/abc" }
+
+    - name: Check that the ntfy topic follows the CI hosts' by default
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup.env.j2')
+            is search('(?m)^RAHVO_BACKUP_NTFY_URL=https://ntfy.sh/shared$')
+      vars:
+        ci_host_ntfy_topic: shared
+
+    - name: Check the recipients file
+      ansible.builtin.assert:
+        that:
+          - recipients | reject('match', '^#') | list == [key, second]
+        fail_msg: "{{ recipients }}"
+      vars:
+        second: "age1{{ 'p' * 58 }}"
+        rahvo_backup_age_recipients: ["{{ key }}", "{{ second }}"]
+        recipients: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/recipients.txt.j2').splitlines() }}"
+
+    - name: Check the off-site script
+      ansible.builtin.assert:
+        that:
+          - "'set -eu' in lines"
+          - lines[-1] == rahvo_backup_offsite
+      vars:
+        rahvo_backup_offsite: rclone copy "$RAHVO_BACKUP_FILE" offsite:rahvo/nightly/
+        lines: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/offsite.sh.j2').splitlines() }}"
+
+    - name: Check the units
+      ansible.builtin.assert:
+        that:
+          - "'ExecStart=/usr/local/bin/rahvo-backup dump' in dump"
+          - "'ExecStart=/usr/local/bin/rahvo-backup restore-test' in restore"
+          - "'ExecStart=/usr/local/bin/rahvo-backup alert %i' in alert"
+          - "'OnFailure=rahvo-backup-alert@%n.service' in dump"
+          - "'OnFailure=rahvo-backup-alert@%n.service' in restore"
+          - "'EnvironmentFile=/etc/rahvo-backup/rahvo-backup.env' in dump"
+          - "'OnCalendar=*-*-* 05:30' in timer"
+          - "'Persistent=true' in timer"
+          - "'OnCalendar=Sun *-*-* 06:15' in restore_timer"
+      vars:
+        dump: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup.service.j2').splitlines() }}"
+        restore: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup-restore-test.service.j2').splitlines() }}"
+        alert: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup-alert@.service.j2').splitlines() }}"
+        timer: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup.timer.j2').splitlines() }}"
+        restore_timer: "{{ lookup('ansible.builtin.template', '../roles/rahvo_backup/templates/rahvo-backup-restore-test.timer.j2').splitlines() }}"
+
+    # While rahvo_backup_enabled is false, the play ends before it gathers
+    # facts: web-1 is never reached.
+    - name: Check the play in site.yml
+      ansible.builtin.assert:
+        that:
+          - play.hosts == 'web'
+          - play.gather_facts == false
+          - play.pre_tasks[0]['ansible.builtin.meta'] == 'end_host'
+          - play.pre_tasks[0].when == 'not (rahvo_backup_enabled | bool) or not web_host_address'
+          - play.roles == ['rahvo_backup']
+        fail_msg: "{{ play | to_json }}"
+      vars:
+        play: "{{ lookup('ansible.builtin.file', '../site.yml') | from_yaml | selectattr('name', 'eq', 'Rahvo backup') | first }}"
