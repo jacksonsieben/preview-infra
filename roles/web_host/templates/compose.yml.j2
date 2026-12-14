@@ -1,0 +1,9 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+services:
+  cloudflared:
+    image: {{ web_host_cloudflared_image }}
+    command: tunnel --no-autoupdate run
+    env_file: .env
+    # Host network: Traefik publishes on 127.0.0.1:80 only.
+    network_mode: host
+    restart: unless-stopped

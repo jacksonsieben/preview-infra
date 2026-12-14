@@ -1,7 +1,7 @@
 ---
 # The settings of the PR previews on ci-1 (roles/ci_previews): its tunnel's
 # routes, the hosts its Traefik serves, the names the preview host keeps,
-# Coolify's key line, and the Traefik file of preview-access there. Offline:
+# how tinker finds ci-1, and the Traefik file of preview-access there. Offline:
 # no API call, nothing changed, and group_vars/all/local.yml is not read.
 #
 #   ansible-playbook tests/ci_previews_settings.yml
@@ -71,17 +71,13 @@
           - {name: example.com, zone: example.com}
           - {name: main.example.dev, zone: example.dev}
 
-    - name: Check Coolify's key line and how tinker finds ci-1
+    # Coolify's key line is roles/coolify_server's (tests/coolify_server.yml).
+    - name: Check how tinker finds ci-1, and its networks
       ansible.builtin.assert:
         that:
-          - ci_previews_coolify_key_line == expected
           - ci_previews_coolify_server_php == "App\\Models\\Server::where('name', 'ci-1')->firstOrFail()"
           - ci_previews_docker_networks == ['previews-myapp', 'previews-site']
-        fail_msg: "{{ ci_previews_coolify_key_line }} | {{ ci_previews_coolify_server_php }}"
-      vars:
-        expected: >-
-          from="100.101.102.103",no-agent-forwarding,no-port-forwarding,no-X11-forwarding
-          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEx preview-infra: Coolify on the preview host
+        fail_msg: "{{ ci_previews_coolify_server_php }} | {{ ci_previews_docker_networks }}"
 
     - name: Check the middlewares of the preview host
       ansible.builtin.assert:

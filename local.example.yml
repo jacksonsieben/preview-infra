@@ -166,3 +166,22 @@ coolify_apps:
 #     server: ci-1                 # ci_previews_coolify_server
 #     network: myapp               # one of ci_previews_networks
 #     memory: 768m                 # optional, else ci_previews_memory
+
+# The web host, web-1 (README, Web host (web-1)): a remote server of Coolify
+# here that runs published images only, never a build, behind its own tunnel
+# and Cloudflare Access. Its address, a Tailscale address or MagicDNS name:
+# web_host_address: 100.101.102.106
+# web_host_coolify_key: ssh-ed25519 AAAA...      # web-1's key in Coolify, public half
+# web_host_zone: rahvo.app                       # a Cloudflare zone of its own
+# web_host_hostnames: [rahvo.app]                # the zone itself by default
+# web_host_access_emails: [you@example.com]      # preview_access_emails by default
+# In coolify_apps above, its image app on web-1, made by hand first:
+#   - repo: you/rahvo
+#     name: rahvo
+#     project: Rahvo
+#     image: ghcr.io/you/rahvo
+#     image_tag: v1.0.0
+#     port: 8080
+#     healthcheck_path: /health
+#     server: web-1                # web_host_coolify_server
+#     domains: [rahvo.app]         # from web_host_hostnames

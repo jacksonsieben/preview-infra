@@ -80,9 +80,3 @@ ci_previews_docker_networks: >-
 ci_previews_host: "{{ groups['ci'] | default(['ci-1'], true) | first }}"
 
 ci_previews_coolify_server_php: "App\\Models\\Server::where('name', '{{ ci_previews_coolify_server }}')->firstOrFail()"
-
-# The line of root's authorized_keys that lets Coolify in: its key, from the
-# preview host's tailnet address only, and nothing forwarded.
-ci_previews_coolify_key_line: >-
-  from="{{ ci_previews_coolify_address }}",no-agent-forwarding,no-port-forwarding,no-X11-forwarding
-  {{ (ci_previews_coolify_key | trim).split()[:2] | join(' ') }} preview-infra: Coolify on the preview host

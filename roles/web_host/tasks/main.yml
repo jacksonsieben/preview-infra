@@ -1,0 +1,225 @@
+---
+# web-1's own Cloudflare tunnel (web_host_tunnel_name), remotely managed like
+# ci-1's (roles/ci_previews, tunnel.yml): each host of web_host_hostnames is
+# routed to Coolify's Traefik there, on 127.0.0.1:80, behind a Cloudflare
+# Access application that lets only web_host_access_emails in. No port is
+# open to the internet: cloudflared connects out. TLS ends at Cloudflare, so
+# an app's domain in Coolify is http://<host>.
+#
+# The Access application is saved before the DNS records point at the
+# tunnel, so no host is ever public. Every API call runs on the controller,
+# with the API token; this host only gets the tunnel's token.
+
+- name: Check web-1's settings
+  ansible.builtin.include_tasks: checks.yml
+
+- name: Configure web-1's tunnel through Cloudflare's API
+  delegate_to: localhost
+  become: false
+  vars:
+    web_host_cf_headers:
+      Authorization: "Bearer {{ cloudflare_api_token }}"
+  block:
+    - name: Check the Cloudflare API token
+      ansible.builtin.assert:
+        that: cloudflare_api_token | length > 0
+        fail_msg: >-
+          Set CLOUDFLARE_API_TOKEN or cloudflare_api_token_ref (README, Step 2):
+          web-1's tunnel, Access and DNS go through Cloudflare's API.
+        quiet: true
+      no_log: true
+
+    - name: Look up web-1's zone
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/zones?name={{ web_host_zone | lower | urlencode }}"
+        headers: "{{ web_host_cf_headers }}"
+      register: web_host_zone_lookup
+      check_mode: false
+      failed_when: web_host_zone_lookup.json.result | default([]) | length != 1
+
+    - name: Remember the zone and account ids
+      ansible.builtin.set_fact:
+        web_host_zone_id: "{{ web_host_zone_lookup.json.result[0].id }}"
+        web_host_account_id: "{{ web_host_zone_lookup.json.result[0].account.id }}"
+
+    - name: Look up web-1's tunnel
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/accounts/{{ web_host_account_id }}/cfd_tunnel?name={{ web_host_tunnel_name | urlencode }}&is_deleted=false"
+        headers: "{{ web_host_cf_headers }}"
+      register: web_host_tunnel_lookup
+      check_mode: false
+
+    - name: Create web-1's tunnel
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/accounts/{{ web_host_account_id }}/cfd_tunnel"
+        method: POST
+        headers: "{{ web_host_cf_headers }}"
+        body_format: json
+        body:
+          name: "{{ web_host_tunnel_name }}"
+          config_src: cloudflare
+      register: web_host_tunnel_created
+      changed_when: true
+      when: web_host_tunnel_lookup.json.result | length == 0
+
+    - name: Remember web-1's tunnel id
+      ansible.builtin.set_fact:
+        web_host_tunnel_id: >-
+          {{ (web_host_tunnel_created.json.result
+              if web_host_tunnel_created is not skipped
+              else web_host_tunnel_lookup.json.result | first | default({'id': ''})).id }}
+
+    - name: Read web-1's tunnel routes
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/accounts/{{ web_host_account_id }}/cfd_tunnel/{{ web_host_tunnel_id }}/configurations"
+        headers: "{{ web_host_cf_headers }}"
+      register: web_host_tunnel_config
+      check_mode: false
+      # In check mode, a tunnel the task above would create has no id yet.
+      when: web_host_tunnel_id | length > 0
+
+    # Cloudflare adds defaults to stored rules, so compare only the fields set here.
+    - name: Set web-1's tunnel routes
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/accounts/{{ web_host_account_id }}/cfd_tunnel/{{ web_host_tunnel_id }}/configurations"
+        method: PUT
+        headers: "{{ web_host_cf_headers }}"
+        body_format: json
+        body:
+          config:
+            ingress: "{{ web_host_ingress }}"
+      changed_when: true
+      when: current != wanted
+      vars:
+        current: >-
+          {%- for r in (web_host_tunnel_config.json.result.config | default({}, true)).ingress | default([]) -%}
+          {{ r.hostname | default('') }}|{{ r.path | default('') }}|{{ r.service }};
+          {%- endfor -%}
+        wanted: >-
+          {%- for r in web_host_ingress -%}
+          {{ r.hostname | default('') }}|{{ r.path | default('') }}|{{ r.service }};
+          {%- endfor -%}
+
+    # --- Access, before any host points at the tunnel ------------------------
+
+    - name: Put web-1's hosts behind Cloudflare Access
+      ansible.builtin.include_role:
+        name: cloudflare_tunnel
+        tasks_from: access
+        apply:
+          delegate_to: localhost
+          become: false
+      vars:
+        access_zone: "{{ web_host_access_zone }}"
+        cloudflare_api: "{{ web_host_cloudflare_api }}"
+        cloudflare_account_id: "{{ web_host_account_id }}"
+        cloudflare_access_auds: {}
+
+    # --- DNS -----------------------------------------------------------------
+
+    - name: Look up the DNS records of web-1's hosts
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/zones/{{ web_host_zone_id }}/dns_records?name={{ item | urlencode }}"
+        headers: "{{ web_host_cf_headers }}"
+      loop: "{{ web_host_host_names }}"
+      register: web_host_record_lookup
+      check_mode: false
+
+    # A host with an A and an AAAA record, say, has more than one: replacing
+    # one would leave the other in place.
+    - name: Check that each of web-1's hosts has one DNS record at most
+      ansible.builtin.assert:
+        that: item.json.result | default([]) | length <= 1
+        fail_msg: >-
+          {{ item.item }} has {{ item.json.result | length }} DNS records:
+          remove the others in Cloudflare's dashboard and rerun, and its
+          record becomes a CNAME to web-1's tunnel.
+        quiet: true
+      loop: "{{ web_host_record_lookup.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Point web-1's hosts at its tunnel
+      ansible.builtin.uri:
+        url: >-
+          {{ web_host_cloudflare_api }}/zones/{{ web_host_zone_id }}/dns_records{{
+             '/' ~ item.json.result[0].id if item.json.result else '' }}
+        method: "{{ 'PUT' if item.json.result else 'POST' }}"
+        headers: "{{ web_host_cf_headers }}"
+        body_format: json
+        body:
+          type: CNAME
+          name: "{{ item.item }}"
+          content: "{{ web_host_tunnel_id }}.cfargotunnel.com"
+          proxied: true
+          comment: Managed by preview-infra (web-1)
+      loop: "{{ web_host_record_lookup.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: true
+      when: >-
+        not item.json.result
+        or item.json.result[0].type != 'CNAME'
+        or item.json.result[0].content != web_host_tunnel_id ~ '.cfargotunnel.com'
+        or not item.json.result[0].proxied
+
+    - name: Read web-1's tunnel token
+      ansible.builtin.uri:
+        url: "{{ web_host_cloudflare_api }}/accounts/{{ web_host_account_id }}/cfd_tunnel/{{ web_host_tunnel_id }}/token"
+        headers: "{{ web_host_cf_headers }}"
+      register: web_host_tunnel_token
+      check_mode: false
+      no_log: true
+      # In check mode, a tunnel to create has no id, nor a token, yet.
+      when: web_host_tunnel_id | length > 0
+
+# --- cloudflared on this host ------------------------------------------------
+
+- name: Create the cloudflared directory
+  ansible.builtin.file:
+    path: "{{ web_host_cloudflared_dir }}"
+    state: directory
+    mode: "0750"
+
+- name: Write the tunnel token
+  ansible.builtin.copy:
+    content: "TUNNEL_TOKEN={{ web_host_tunnel_token.json.result }}\n"
+    dest: "{{ web_host_cloudflared_dir }}/.env"
+    mode: "0600"
+  no_log: true
+  when: web_host_tunnel_token is not skipped
+  notify: Restart web-1's cloudflared
+
+- name: Write the cloudflared compose file
+  ansible.builtin.template:
+    src: compose.yml.j2
+    dest: "{{ web_host_cloudflared_dir }}/compose.yml"
+    mode: "0644"
+  notify: Restart web-1's cloudflared
+
+- name: Start cloudflared
+  ansible.builtin.command:
+    cmd: docker compose up -d
+    chdir: "{{ web_host_cloudflared_dir }}"
+  register: web_host_cloudflared_up
+  changed_when: "'Started' in web_host_cloudflared_up.stderr or 'Recreated' in web_host_cloudflared_up.stderr"
+
+- name: Apply the cloudflared changes now
+  ansible.builtin.meta: flush_handlers
+
+# Nothing on web-1's hosts may answer without the Access login. A new DNS
+# record can take a little while to resolve, hence the retries.
+- name: Check that web-1's hosts ask for a login
+  ansible.builtin.uri:
+    url: "https://{{ item }}/"
+    follow_redirects: none
+  loop: "{{ web_host_host_names }}"
+  register: web_host_access_probe
+  delegate_to: localhost
+  become: false
+  failed_when: >-
+    web_host_access_probe.status | default(0) != 302
+    or '/cdn-cgi/access/' not in web_host_access_probe.location | default('')
+  until: web_host_access_probe is not failed
+  retries: 12
+  delay: 10

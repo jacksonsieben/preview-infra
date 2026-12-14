@@ -1,0 +1,152 @@
+---
+# On the preview host: the settings Coolify keeps in its database for the
+# remote server coolify_server_name (README, Previews on ci-1 and Web host
+# (web-1)). The server has no Coolify of its own; the preview host's manages
+# it over SSH, and changes its proxy from here, with the same tasks as for
+# this host:
+#
+#   - at most coolify_server_concurrent_builds builds at once there;
+#   - its Traefik on 127.0.0.1 only, where the server's cloudflared or
+#     Tailscale Serve reaches it;
+#   - Sentinel (metrics) off, unless coolify_server_sentinel is none;
+#   - with coolify_server_image_only, no application there that builds.
+#
+# The server is added to Coolify by hand. Until it is, this only says so, and
+# coolify_server_found is false: the caller's own settings of the server
+# (roles/ci_previews, coolify.yml) wait for it too.
+
+- name: "Check the Sentinel setting of {{ coolify_server_name }}"
+  ansible.builtin.assert:
+    that:
+      - coolify_server_name is match('^[A-Za-z0-9._-]+$')
+      - coolify_server_sentinel is none or not (coolify_server_sentinel | bool)
+    fail_msg: >-
+      Sentinel on {{ coolify_server_name }} would send its metrics to the
+      preview host, which the Tailscale ACL refuses (README, Tailscale ACL):
+      leave coolify_server_sentinel false, or none to keep it as it is.
+    quiet: true
+
+# read-only: one exists() query on Coolify's database.
+- name: "Look up {{ coolify_server_name }} in Coolify"
+  ansible.builtin.command:
+    argv:
+      - docker
+      - exec
+      - coolify
+      - php
+      - /var/www/html/artisan
+      - tinker
+      - --execute
+      - >-
+        echo App\Models\Server::where('name', '{{ coolify_server_name }}')->exists() ? 'found' : 'missing';
+  register: coolify_server_lookup
+  check_mode: false
+  changed_when: false
+  failed_when: >-
+    coolify_server_lookup.rc != 0
+    or coolify_server_lookup.stdout_lines | select('in', ['found', 'missing']) | list | length == 0
+
+# Facts, so the caller and the roles included below see them whatever their
+# own vars. Never coolify_server_php itself: as a fact it would outrank the
+# coolify role's default (this host) for the rest of the run.
+- name: "Remember whether {{ coolify_server_name }} is in Coolify"
+  ansible.builtin.set_fact:
+    coolify_server_found: "{{ 'found' in coolify_server_lookup.stdout_lines }}"
+    coolify_server_remote_php: "{{ coolify_server_php_lookup }}"
+
+- name: "Report {{ coolify_server_name }} missing from Coolify"
+  ansible.builtin.debug:
+    msg: >-
+      Coolify has no server named '{{ coolify_server_name }}' yet. Add it
+      (Servers → + Add, then Validate) and rerun the playbook: its proxy gets
+      its settings then.
+  when: not coolify_server_found
+
+- name: "Configure {{ coolify_server_name }} in Coolify"
+  when: coolify_server_found
+  block:
+    - name: "Limit the builds Coolify runs at once on {{ coolify_server_name }}"
+      ansible.builtin.include_role:
+        name: coolify
+        tasks_from: build_limit
+      vars:
+        coolify_server_php: "{{ coolify_server_remote_php }}"
+        coolify_concurrent_builds: "{{ coolify_server_concurrent_builds | int }}"
+
+    - name: "Publish the proxy of {{ coolify_server_name }} on loopback only"
+      ansible.builtin.include_role:
+        name: coolify
+        tasks_from: proxy_ports
+      vars:
+        coolify_server_php: "{{ coolify_server_remote_php }}"
+
+    # The settings change and Coolify's own action stops the container, as
+    # the dashboard's switch does. Older Coolify releases have no
+    # StopSentinel: the container is removed over SSH instead.
+    - name: "Turn Sentinel off on {{ coolify_server_name }}"
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - coolify
+          - php
+          - /var/www/html/artisan
+          - tinker
+          - --execute
+          - >-
+            $s = {{ coolify_server_remote_php }};
+            $st = $s->settings;
+            if (! $st->is_sentinel_enabled && ! $st->is_metrics_enabled) { echo 'ok'; } else {
+              $st->is_sentinel_enabled = false;
+              $st->is_metrics_enabled = false;
+              $st->save();
+              if (class_exists('App\Actions\Server\StopSentinel')) { App\Actions\Server\StopSentinel::run($s); }
+              else { instant_remote_process(['docker rm -f coolify-sentinel'], $s, false); }
+              echo 'changed';
+            }
+      register: coolify_server_sentinel_set
+      changed_when: "'changed' in coolify_server_sentinel_set.stdout_lines"
+      failed_when: >-
+        coolify_server_sentinel_set.rc != 0
+        or coolify_server_sentinel_set.stdout_lines | select('in', ['ok', 'changed']) | list | length == 0
+      when: coolify_server_sentinel is not none
+
+    # read-only: lists the names of the server's applications that build.
+    - name: "Look for applications that build on {{ coolify_server_name }}"
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - coolify
+          - php
+          - /var/www/html/artisan
+          - tinker
+          - --execute
+          - >-
+            echo 'builds:' . json_encode(({{ coolify_server_remote_php }})->standaloneDockers()->get()
+            ->flatMap(fn ($d) => $d->applications()->get())
+            ->reject(fn ($a) => $a->build_pack === 'dockerimage')
+            ->pluck('name')->values());
+      register: coolify_server_builds
+      check_mode: false
+      changed_when: false
+      failed_when: >-
+        coolify_server_builds.rc != 0
+        or coolify_server_builds.stdout_lines | select('match', '^builds:\[') | list | length == 0
+      when: coolify_server_image_only | bool
+
+    # A build there would take the memory of what runs there (README, Web
+    # host (web-1)): images are built elsewhere and only pulled there.
+    - name: "Check that nothing builds on {{ coolify_server_name }}"
+      ansible.builtin.assert:
+        that: coolify_server_build_apps | length == 0
+        fail_msg: >-
+          {{ coolify_server_name }} only runs published images, but these
+          applications there build: {{ coolify_server_build_apps | join(', ') }}.
+          Move them to another server, or delete them, in Coolify (README, Web
+          host (web-1)).
+        quiet: true
+      vars:
+        coolify_server_build_apps: >-
+          {{ (coolify_server_builds.stdout_lines | select('match', '^builds:\[') | last)[7:] | from_json }}
+      when: coolify_server_image_only | bool

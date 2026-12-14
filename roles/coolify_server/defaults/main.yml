@@ -1,0 +1,47 @@
+---
+# A remote server of the preview host's Coolify (README, Previews on ci-1 and
+# Web host (web-1)): Coolify logs in as root over SSH through the tailnet, with
+# its key, from the preview host only, and builds or runs there. The play
+# that includes this role passes the settings below; they have no global
+# default.
+
+# The server's name in Coolify (Servers → + Add).
+coolify_server_name: ""
+
+# The preview host's tailnet IPv4 (`tailscale ip -4` there): the only address
+# Coolify's key is accepted from.
+coolify_server_coolify_address: ""
+
+# The public half of the server's private key in Coolify (Keys & Tokens).
+coolify_server_coolify_key: ""
+
+# --- On the preview host (tasks/coolify.yml) --------------------------------
+
+# Builds Coolify runs at once on the server.
+coolify_server_concurrent_builds: 1
+
+# Coolify's Sentinel (metrics) on the server: false turns it off and stops
+# its container, true is refused (it would call the preview host, which the
+# Tailscale ACL refuses), none leaves it as it is.
+coolify_server_sentinel: false
+
+# true: Coolify may only run published images there, never build. A run stops
+# while any application on the server builds (README, Web host (web-1)).
+coolify_server_image_only: false
+
+# --- Derived ------------------------------------------------------------------
+
+# The comment that marks the key line, and the sshd block, as this role's.
+coolify_server_marker: "preview-infra: Coolify on the preview host"
+
+# The line of root's authorized_keys that lets Coolify in: its key, from the
+# preview host's tailnet address only, and nothing forwarded.
+coolify_server_key_line: >-
+  from="{{ coolify_server_coolify_address }}",no-agent-forwarding,no-port-forwarding,no-X11-forwarding
+  {{ (coolify_server_coolify_key | trim).split()[:2] | join(' ') }} {{ coolify_server_marker }}
+
+# The server in Coolify's database, for tinker.
+coolify_server_php_lookup: "App\\Models\\Server::where('name', '{{ coolify_server_name }}')->firstOrFail()"
+
+# sshd's systemd service, from roles/ci_host when it ran on this host.
+coolify_server_sshd_service: "{{ ci_host_sshd_service | default('ssh') }}"

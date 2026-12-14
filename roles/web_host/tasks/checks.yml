@@ -1,0 +1,23 @@
+---
+# web-1's settings, checked before anything changes. Nothing here calls
+# Cloudflare (tests/web_host_settings.yml runs these offline).
+
+- name: Check web-1's hosts
+  ansible.builtin.assert:
+    that:
+      - web_host_zone is match('^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$')
+      - web_host_host_names | length > 0
+      - web_host_host_names | reject('match', '^([a-z0-9-]+\.)*' ~ (web_host_zone | lower | regex_escape) ~ '$') | list | length == 0
+      - web_host_zone | lower not in web_host_taken_zones
+      - web_host_host_names | intersect(production_hostnames | map('lower') | list) | length == 0
+      - web_host_access_emails | length > 0
+      - web_host_tunnel_name not in [cloudflare_tunnel_name | default('preview-host'), ci_previews_tunnel_name | default('ci-1-previews')]
+    fail_msg: >-
+      web-1 needs web_host_zone (a Cloudflare zone of its own, read
+      '{{ web_host_zone }}'), web_host_hostnames on it
+      ({{ web_host_host_names }}), none of them in production_hostnames, and
+      web_host_access_emails. Its zone can't be `domain`, a zone of
+      preview_zones or of ci_previews_zones ({{ web_host_taken_zones }}): its
+      wildcard and routes belong to the preview host or ci-1. Its tunnel
+      (web_host_tunnel_name) is its own.
+    quiet: true

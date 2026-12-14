@@ -73,38 +73,15 @@
 
     # --- Coolify's access ----------------------------------------------------
 
-    # The key line limits itself to the preview host's address too.
-    - name: Let Coolify's key in as root
-      ansible.builtin.lineinfile:
-        path: /root/.ssh/authorized_keys
-        regexp: ' preview-infra: Coolify on the preview host$'
-        line: "{{ ci_previews_coolify_key_line }}"
-        create: true
-        mode: "0600"
-
-    # read-only: command -v prints a path.
-    - name: Find sshd
-      ansible.builtin.shell:
-        cmd: PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v sshd
-      register: ci_previews_sshd
-      check_mode: false
-      changed_when: false
-
-    # ci_host's drop-in says PermitRootLogin no for everyone. A Match block
-    # runs to the end of the file, so it goes at the end of the main
-    # sshd_config, after every global setting (as on the preview host,
-    # roles/coolify, host_access.yml). AllowUsers (tailnet addresses) still
-    # applies.
-    - name: Allow root logins with a key from the preview host
-      ansible.builtin.blockinfile:
-        path: /etc/ssh/sshd_config
-        marker: "# {mark} preview-infra: Coolify on the preview host"
-        insertafter: EOF
-        block: |
-          Match User root Address {{ ci_previews_coolify_address }}/32
-              PermitRootLogin prohibit-password
-        validate: "{{ ci_previews_sshd.stdout }} -t -f %s"
-      notify: Reload sshd for Coolify
+    # Root logs in with Coolify's key, from the preview host only (also the
+    # web host's, roles/coolify_server).
+    - name: Let the preview host's Coolify in
+      ansible.builtin.include_role:
+        name: coolify_server
+      vars:
+        coolify_server_name: "{{ ci_previews_coolify_server }}"
+        coolify_server_coolify_address: "{{ ci_previews_coolify_address }}"
+        coolify_server_coolify_key: "{{ ci_previews_coolify_key }}"
 
     # --- Docker networks -----------------------------------------------------
 

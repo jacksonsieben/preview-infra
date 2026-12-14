@@ -746,7 +746,7 @@ What the setup uses on the tailnet:
 | your own devices | `ci-1` :443 | PR previews of tailnet-only zones on `ci-1` |
 | your own devices | any host :22 | SSH |
 | `tag:coolify` | `tag:ci` :22 | Coolify manages `ci-1` over SSH; the playbook reaches `ci-1` the same way |
-| `tag:coolify` | `tag:web` :22 | SSH from the preview host to the web host |
+| `tag:coolify` | `tag:web` :22 | Coolify manages the web host (`web-1`) over SSH; the playbook reaches it the same way |
 
 Nothing else: no host reaches your devices or another host, and nothing
 here needs it. Let's Encrypt, Cloudflare's API and the tunnels go over the
@@ -1508,6 +1508,158 @@ from `ci-1` (`docker ps -a --filter label=coolify.pullRequestId=<n>` and
    `previews-*` networks on `ci-1` (`docker network rm`), and the key `ci-1`
    in Coolify.
 
+## Web host (web-1)
+
+`web-1` runs production images for the preview host's Coolify: a small
+machine (an E2.1.Micro, 1 GB, on a Pay As You Go account) that Coolify
+manages as a remote server over SSH through the tailnet, as it manages
+`ci-1`. Nothing is built there: Coolify takes only **image** apps on it,
+pulling what a release workflow published. Its own cloudflared brings
+`web_host_hostnames` (`rahvo.app`) to Coolify's Traefik there, which listens
+on `127.0.0.1` only, behind a Cloudflare Access application. No port is
+open to the internet, and GitHub's webhooks and the deploy call still reach
+the preview host, never `web-1`.
+
+```
+release workflow ─► https://coolify.<domain>/api/v1/deploy ─► Coolify on the preview host
+                                                                 │ SSH as root, through the tailnet:
+                                                                 │ pulls the image and runs it on web-1
+                                                                 ▼
+https://rahvo.app ─► Cloudflare ─► web-1's tunnel ─► Traefik ─► rahvo ─► rahvo-db
+                     (Access)      (cloudflared)    127.0.0.1    (image)   (Postgres)
+```
+
+The preview host only has to be on for a deploy: with it off, `web-1` keeps
+serving. The play `Web host` (`--limit web`) gives `web-1`:
+
+- the base of `ci-1` ([Remote host (ci-1)](#remote-host-ci-1)): the
+  tailnet only (ufw), sshd with keys and no root, security updates with
+  reboots at `ci_host_reboot_time`, 2 GB of swap (`web_host_swap_mb`), and
+  Docker. No `memory-floor`: Oracle's idle reclaim doesn't count memory on an
+  E2 shape, and the Pay As You Go account pays for idle time;
+- Coolify's root login, with its key, from the preview host's tailnet
+  address only (`roles/coolify_server`, as on `ci-1`);
+- its tunnel (`web_host_tunnel_name`), one route per host to
+  `http://127.0.0.1:80`, the Access application `preview-infra: web-1
+  (<zone>)` letting only `web_host_access_emails` in, and a proxied CNAME
+  per host. Access is saved before the DNS records point at the tunnel, and
+  the run ends by checking that each host asks for the login.
+
+The preview host's play sets, in Coolify, `web-1`'s proxy on `127.0.0.1`,
+one build at a time, *Sentinel* off (it would have `web-1` call the preview
+host, which the [Tailscale ACL](#tailscale-acl) refuses), and stops if any
+application on `web-1` builds. In `coolify_apps`, an entry with
+`server: web-1` must have an `image`, a `name`, and `domains` from
+`web_host_hostnames`; Coolify's limits and networks of `ci-1` don't apply
+to it. TLS ends at Cloudflare, so its domain in Coolify is `http://rahvo.app`
+([Why `http://` in Coolify](#why-http-in-coolify)). Its Postgres backups are
+not part of this play.
+
+### Set it up
+
+In the tailnet, in Coolify and in `local.yml`, in this order. The API token
+needs `rahvo.app`'s zone among the zones it edits (DNS), plus the tunnels and
+Access of the account, as for the preview host. Each run is the whole
+playbook, `ansible-playbook site.yml -K`: the preview host's play sets
+`web-1` in Coolify, and `web-1`'s play sets the host.
+
+1. **The host:** Ubuntu, on the tailnet with `tag:web`
+   (`sudo tailscale up --advertise-tags=tag:web`), and your key for
+   `web_host_user`.
+2. **A key for `web-1` in Coolify:** *Keys & Tokens → Private Keys → + Add →
+   Generate new ED25519 SSH Key*, name `web-1`, *Continue*. Copy its public
+   key. Not `ci-1`'s: each server has its own.
+3. **Settings** in `group_vars/all/local.yml`:
+
+   ```yaml
+   web_host_address: <host>                  # web-1's Tailscale address or MagicDNS name
+   web_host_coolify_key: ssh-ed25519 AAAA... # web-1's key in Coolify, public half
+   web_host_zone: rahvo.app
+   web_host_access_emails: [<you>]           # preview_access_emails by default
+   ```
+
+   `web_host_coolify_address` is `ci_previews_coolify_address` (the preview
+   host's `tailscale ip -4`) unless you set it.
+4. **Run the playbook.** `web-1` gets its base, Coolify's login, its tunnel
+   (Zero Trust → Networks → Tunnels shows `web-1` *Healthy*), Access and the
+   DNS records; `https://rahvo.app` asks for the Access login.
+   `Coolify has no server named 'web-1' yet` is expected.
+5. **`web-1` in Coolify:** *Servers → + Add*: name `web-1`
+   (`web_host_coolify_server`), IP address: `web-1`'s **Tailscale IP**
+   (`tailscale ip -4` there), port 22, user `root`, key `web-1`.
+   *Continue*, then *Validate Server*: Docker is already there. Leave
+   *Sentinel* off.
+6. **The destination `rahvo`:** *Servers → web-1 → Destinations → + Add*,
+   name and network `rahvo`.
+7. **Run the playbook again.** It sets `web-1`'s proxy (127.0.0.1 only),
+   its build limit and *Sentinel* off, and starts the proxy.
+8. **The Database `rahvo-db`:** *Projects → Rahvo → + Add → Resource →
+   PostgreSQL*, server `web-1`, destination `rahvo`, name `rahvo-db`. Leave
+   *Make it publicly available* off: the app reaches it on the network
+   `rahvo`. Copy its internal URL for the app's `DATABASE_URL`
+   (`production_env`, [Environment variables](#environment-variables)).
+9. **The image app `rahvo`:** *Projects → Rahvo → + Add → Resource → Docker
+   Image*, `ghcr.io/<owner>/rahvo` (public: no registry login), server
+   `web-1`, destination `rahvo`, name `rahvo`. Don't press *Deploy*.
+10. **`coolify_apps`** in `local.yml`:
+
+    ```yaml
+    - repo: <owner>/rahvo
+      name: rahvo
+      project: Rahvo
+      image: ghcr.io/<owner>/rahvo
+      image_tag: latest
+      port: 8080
+      healthcheck_path: /health
+      server: web-1
+      domains: [rahvo.app]
+      production_env:
+        DATABASE_URL: "{{ lookup('community.general.onepassword', 'rahvo-db', field='url', vault='Ansible') }}"
+    ```
+
+    Check it with `ansible-playbook apps_plan.yml`, then **run the playbook
+    a third time:** it sets the domain (`http://rahvo.app`), port, health
+    check, *Auto Deploy* off and the variables, deploys it once, and prints
+    its `DEPLOY_WEBHOOK_URL`.
+11. **A token for deploys only:** as in [Deploy on release](#deploy-on-release),
+    an API token with only the `deploy` permission, and
+    `DEPLOY_WEBHOOK_URL` and `DEPLOY_WEBHOOK_TOKEN` in the repository's
+    Actions secrets. The release workflow calls it after pushing the image.
+12. **The previews, on `ci-1`:** the app `rahvo-previews`, made by hand as
+    in [Previews on ci-1](#turn-it-on) step 7 (server `ci-1`, destination
+    `previews-rahvo`, Dockerfile), with *Docker Build Stage Target*
+    `preview` in its *Build* settings, which the playbook leaves alone. Its
+    entry in `coolify_apps` has `server: ci-1`, `network: rahvo` and a zone
+    of `ci_previews_zones` (a [tailnet-only](#tailnet-only-zones) one keeps
+    them off the internet), with `previews: true`.
+
+### Check
+
+| Where | Command or URL | Expected |
+|---|---|---|
+| browser | `https://rahvo.app` | the Access login, then the app |
+| anywhere | `curl -sI https://rahvo.app \| grep -i '^location'` | a `location` on `/cdn-cgi/access/` |
+| Coolify | *Servers → web-1* | *Reachable*, *Sentinel* off, proxy running |
+| Coolify | the app `rahvo` | *Running*, on `web-1` |
+| `web-1` | `sudo ss -tlnp \| grep -E ':(80\|443) '` | `127.0.0.1:80` and `127.0.0.1:443` only |
+| `web-1` | `sudo ufw status` | `Anywhere on tailscale0` only |
+| `web-1` | `docker ps --format '{{.Names}}'` | `coolify-proxy`, `cloudflared`, the app and `rahvo-db`; no `coolify-sentinel` |
+| `web-1` | `swapon --show` | `/swapfile`, 2G |
+
+### Rollback
+
+1. In Coolify, delete the app `rahvo` and the Database `rahvo-db` (after a
+   last dump), stop `web-1`'s proxy, then delete the server `web-1`.
+2. Remove the entry with `server: web-1` from `coolify_apps`, and set
+   `web_host_address: ""`: the preview host's play stops looking for
+   `web-1`, and `web-1`'s play skips it.
+3. What stays, to remove by hand: the tunnel `web-1` (Zero Trust →
+   Networks → Tunnels → Delete), the Access application and policy
+   `preview-infra: web-1 (rahvo.app)`, the DNS records of
+   `web_host_hostnames`, the key `web-1` in Coolify, and, on `web-1`,
+   Coolify's line in `/root/.ssh/authorized_keys` and its `Match` block at
+   the end of `/etc/ssh/sshd_config`.
+
 ## Second CI host (ci-2)
 
 `ci-2` is a second, smaller CI machine: ARM64, an Alpine-based distribution
@@ -1758,8 +1910,10 @@ redirects it to HTTPS.
 ```
 site.yml                         playbook: coolify, tailscale_dashboard, cloudflare_tunnel, preview_access, preview_cleanup, coolify_apps,
                                  github_runner, ci_previews (coolify.yml); then ci_host, github_runner and ci_previews on the
-                                 remote host; then ci_host and github_runner on the second CI host (ci_2)
-inventory/hosts.yml              which machine is the preview host, the remote host (ci) and the second CI host (ci_2)
+                                 remote host; then ci_host, coolify_server and web_host on the web host (web); then ci_host and
+                                 github_runner on the second CI host (ci_2)
+inventory/hosts.yml              which machine is the preview host, the remote host (ci), the web host (web) and the
+                                 second CI host (ci_2)
 group_vars/all/defaults.yml      every setting and its default
 group_vars/all/local.yml         your settings (not in git; template: local.example.yml)
 roles/coolify/                   runs Coolify's installer once, binds its ports to loopback, limits concurrent builds,
@@ -1778,8 +1932,11 @@ roles/ci_host/                   remote host base: ufw (tailnet only, DOCKER-USE
                                  memory-floor (never idle for Oracle), the previews' network isolation (nftables), Docker;
                                  on Alpine (ci-2): its own nftables table, the job isolation and its probe, kernel pin,
                                  Docker check, battery guard
-roles/ci_previews/               PR previews on the remote host: Coolify's login, networks, its own tunnel, preview-access,
-                                 preview-limit; and the remote server's settings in the preview host's Coolify (coolify.yml)
+roles/ci_previews/               PR previews on the remote host: networks, its own tunnel, preview-access, preview-limit;
+                                 and the remote server's proxy and cleanup in the preview host's Coolify (coolify.yml)
+roles/coolify_server/            a remote server of Coolify: its root login from the preview host (ci-1, web-1); and, from the
+                                 preview host (coolify.yml), its build limit, proxy on loopback, Sentinel off, image apps only
+roles/web_host/                  the web host's own tunnel, Cloudflare Access and DNS for web_host_hostnames, cloudflared
 tests/tunnel_routes.yml          offline check of the tunnel routes and DNS names
 tests/coolify_env.py             the coolify_apps role against a fake Coolify API
 tests/coolify_build_limit.yml    offline check of the build limit task
@@ -1793,6 +1950,8 @@ tests/battery_guard.py           when runner-battery-guard stops the runners and
 tests/preview_access.py          which requests preview-access lets through, with tokens signed by openssl
 tests/ci_previews_settings.yml   offline check of the remote host's preview routes, hosts, kept names and Traefik file
 tests/ci_previews_coolify.yml    the remote server's Coolify settings against a stand-in for docker
+tests/coolify_server.yml         Coolify's key line, and web-1's Coolify settings, against a stand-in for docker
+tests/web_host_settings.yml      offline check of the web host's tunnel routes, Access application and settings checks
 tests/preview_limit.py           which previews preview-limit stops, against a stand-in for docker
 tests/preview_bots.py            which bot previews preview-bots stops, against stand-ins for Coolify and GitHub
 tests/proxy_dns01.yml            Traefik's certificates through DNS-01 in Coolify's proxy configuration, against a stand-in for docker

@@ -9,6 +9,9 @@
       vars:
         coolify_apps: "{{ [site] + case.apps }}"
         preview_apps: "{{ case.preview_apps | default([]) }}"
+        web_host_address: "{{ case.web_host_address | default(web_host_test_address) }}"
+        web_host_coolify_server: "{{ case.web_host_coolify_server | default('web-1') }}"
+        web_host_zone: rahvo.app
 
     - name: "Remember that {{ case.why }} passed"
       ansible.builtin.set_fact:

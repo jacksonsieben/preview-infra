@@ -460,3 +460,45 @@ ci_previews_max: 3
 
 # Builds at once on ci-1 (Coolify's Concurrent Builds for that server).
 ci_previews_concurrent_builds: 1
+
+# ---------------------------------------------------------------------------
+# Web host (web-1) (README, Web host (web-1))
+#
+# The machine in the `web` group of inventory/hosts.yml: a small host where
+# the preview host's Coolify runs published images (production of an app,
+# such as rahvo.app), as a remote server it reaches over SSH through the
+# tailnet. It gets ci-1's base (tailnet only, key-only sshd, security updates,
+# swap, Docker) but no memory floor, and never builds: Coolify there takes
+# image apps only. Its own cloudflared brings web_host_hostnames to Traefik,
+# which listens on 127.0.0.1 only, behind Cloudflare Access. This repository
+# is public, so its address goes in local.yml. Empty address skips the host.
+# ---------------------------------------------------------------------------
+web_host_address: ""
+web_host_user: ubuntu
+
+# Swap there, in MB (1 GB of memory on an E2.1.Micro).
+web_host_swap_mb: 2048
+
+# web-1 as the server is named in Coolify (Servers → + Add). coolify_apps
+# entries with this `server` run there: images only.
+web_host_coolify_server: web-1
+
+# Coolify logs in to web-1 as root, with a key, from the preview host's
+# tailnet address only (as on ci-1). The key is the public half of the private
+# key web-1 has in Coolify (Keys & Tokens): one of its own, not ci-1's.
+web_host_coolify_address: "{{ ci_previews_coolify_address }}"
+web_host_coolify_key: ""
+
+# The Cloudflare zone of the hosts web-1 serves (rahvo.app), and those hosts:
+# the zone itself unless you list others on it. Each gets a route on web-1's
+# tunnel and a proxied CNAME to it, which replaces the record the name had.
+# Then give the application that domain in Coolify, as http://<host>.
+web_host_zone: ""
+web_host_hostnames: ["{{ web_host_zone }}"]
+
+# web-1's own tunnel. Never the preview host's or ci-1's.
+web_host_tunnel_name: web-1
+
+# Only these e-mails get past Cloudflare Access to web_host_hostnames (a
+# one-time PIN sent to the address). The preview zones' by default.
+web_host_access_emails: "{{ preview_access_emails }}"

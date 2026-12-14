@@ -25,13 +25,14 @@
       - item.preview_name | default('preview') is match('^([a-z0-9]+(-[a-z0-9]+)*)?$')
       - item.healthcheck_path | default('/') is match('^/[A-Za-z0-9._~/?=&%-]*$')
       - item.data_path | default('/') is match('^/[A-Za-z0-9._/-]*$')
-      - item.image is not defined or item.server is not defined
+      - item.image is not defined or item.server is not defined or item.server == web_host_coolify_server
     fail_msg: >-
       Each entry of coolify_apps needs a repo (owner/name) and a project. Its
       zone is `domain` or one of preview_zones, its port a number, its
       preview_name lowercase letters, digits and - (or ""), and
-      healthcheck_path and data_path are paths starting with /. An entry with `image` has
-      no server.
+      healthcheck_path and data_path are paths starting with /. An entry with
+      `image` has no server, or web_host_coolify_server
+      ({{ web_host_coolify_server }}).
     quiet: true
   loop: "{{ coolify_apps_shown }}"
   loop_control:
@@ -54,7 +55,34 @@
       ci_previews_networks, and its zone in ci_previews_zones (README,
       Previews on ci-1).
     quiet: true
-  loop: "{{ coolify_apps_shown | selectattr('server', 'defined') | list }}"
+  loop: >-
+    {{ coolify_apps_shown | selectattr('server', 'defined')
+       | rejectattr('server', 'equalto', web_host_coolify_server) | list }}
+  loop_control:
+    label: "{{ item.name | default(item.repo) }}"
+
+# An app with server: web-1 runs a published image there (README, Web host
+# (web-1)): made by hand in Coolify, corrected here, never created, and never
+# built on web-1. Its domains are hosts of web-1's tunnel.
+- name: Check the applications on web-1
+  ansible.builtin.assert:
+    that:
+      - web_host_address | length > 0
+      - web_host_coolify_server != ci_previews_coolify_server
+      - item.image is defined
+      - item.name | default('') | length > 0
+      - item.network is not defined
+      - item.zone is not defined
+      - item.domains | default([]) | length > 0
+      - item.domains | default([]) | map('lower') | difference(web_host_hostnames | map('lower')) | length == 0
+    fail_msg: >-
+      {{ item.repo }} has server: {{ item.server }}. web-1 runs published
+      images only, never a build: that needs web_host_address, an `image`, a
+      name, no network or zone, and `domains` from web_host_hostnames
+      ({{ web_host_hostnames }}). web_host_coolify_server and
+      ci_previews_coolify_server must differ (README, Web host (web-1)).
+    quiet: true
+  loop: "{{ coolify_apps_shown | selectattr('server', 'defined') | selectattr('server', 'equalto', web_host_coolify_server) | list }}"
   loop_control:
     label: "{{ item.name | default(item.repo) }}"
 
@@ -62,7 +90,8 @@
 # production_hostnames, or one label under a wildcard this host serves
 # (preview_wildcard, or a zone of preview_zones). A zone whose previews moved
 # to ci-1 routes its wildcard there instead. The app on ci-1 is skipped: its
-# domain only gives Coolify the scheme of the preview URLs.
+# domain only gives Coolify the scheme of the preview URLs. So is an app on
+# web-1, whose hosts are routed by web-1's tunnel (checked above).
 - name: Check that every domain of the applications is routed here
   ansible.builtin.assert:
     that: coolify_unrouted | length == 0

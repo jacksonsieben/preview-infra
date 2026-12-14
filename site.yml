@@ -43,6 +43,19 @@
         tasks_from: coolify
       when: ci_previews_enabled | bool
 
+    # web-1's settings in this host's Coolify: its proxy on loopback, one
+    # build at a time, Sentinel off, and no application there that builds
+    # (README, Web host (web-1)). web-1 itself is set up by its play below.
+    - name: web-1 in Coolify
+      ansible.builtin.include_role:
+        name: coolify_server
+        tasks_from: coolify
+      vars:
+        coolify_server_name: "{{ web_host_coolify_server }}"
+        coolify_server_sentinel: false
+        coolify_server_image_only: true
+      when: web_host_address | length > 0
+
 # The remote host's base (firewall, sshd, updates, swap, memory floor, Docker),
 # its GitHub Actions runners and the PR previews it runs for the preview
 # host's Coolify. Run it alone with --limit ci, except the first time the
@@ -86,6 +99,66 @@
     # their limits (README, Previews on ci-1). Takes them down when
     # ci_previews_enabled is false.
     - ci_previews
+
+# The web host (README, Web host (web-1)): ci-1's base (firewall, sshd,
+# updates, swap, Docker) with no memory floor, Coolify's login from the
+# preview host, and its own tunnel to Traefik, behind Cloudflare Access.
+# The preview host's Coolify runs published images there and never builds.
+# Run it alone with --limit web.
+- name: Web host
+  hosts: web
+  become: true
+  gather_facts: false
+  pre_tasks:
+    - name: Skip the web host without an address
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} skipped: set web_host_address in
+          group_vars/all/local.yml (README, Web host (web-1)).
+      when: not web_host_address
+
+    - name: Stop here without an address
+      ansible.builtin.meta: end_host
+      when: not web_host_address
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    # ci_host's tasks for this host are Ubuntu's (ufw, apt, Docker from the
+    # archive): anything else would get the wrong ones.
+    - name: Check that the host runs Ubuntu
+      ansible.builtin.assert:
+        that: ansible_facts.distribution == 'Ubuntu'
+        fail_msg: >-
+          {{ inventory_hostname }} runs {{ ansible_facts.distribution }}: this
+          play is for an Ubuntu machine (README, Web host (web-1)).
+        quiet: true
+
+    - name: Check that web-1 is its own server in Coolify
+      ansible.builtin.assert:
+        that: web_host_coolify_server != ci_previews_coolify_server
+        fail_msg: >-
+          web_host_coolify_server and ci_previews_coolify_server are both
+          '{{ web_host_coolify_server }}': web-1 and ci-1 are two servers in
+          Coolify.
+        quiet: true
+  roles:
+    - role: ci_host
+      vars:
+        ci_host_address_setting: web_host_address
+        ci_host_swap_mb: "{{ web_host_swap_mb }}"
+        # An E2.1.Micro on a Pay As You Go account: Oracle's idle reclaim
+        # doesn't count memory there, and the account pays for idle time.
+        ci_host_memory_floor_enabled: false
+        # No preview runs here: no preview bridges to isolate.
+        ci_host_preview_bridges: []
+    # Root logs in with Coolify's key, from the preview host only.
+    - role: coolify_server
+      vars:
+        coolify_server_name: "{{ web_host_coolify_server }}"
+        coolify_server_coolify_address: "{{ web_host_coolify_address }}"
+        coolify_server_coolify_key: "{{ web_host_coolify_key }}"
+    - web_host
 
 # The second CI host (README, Second CI host (ci-2)): Alpine, nftables and the
 # Docker already there, one `ci-light` runner whose jobs reach the internet
