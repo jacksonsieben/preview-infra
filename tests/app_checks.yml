@@ -13,6 +13,10 @@
   vars:
     site: {repo: you/site, project: Site, domains: [example.com], port: 8080}
     myapp: {repo: you/myapp, name: myapp, project: MyApp, zone: example.dev, preview_name: "", port: 8740}
+    # An image app on web-1 (README, Web host (web-1)).
+    rahvo: {repo: you/rahvo, name: rahvo, project: Rahvo, image: ghcr.io/you/rahvo, server: web-1, domains: [rahvo.app]}
+    # web-1's settings, for each wrong setup unless it sets its own.
+    web_host_test_address: web-1.tailnet.example
     wrong:
       - {why: a zone that is not routed, apps: [{repo: you/x, project: X, zone: example.org}]}
       - {why: no project, apps: [{repo: you/x}]}
@@ -24,6 +28,14 @@
       - {why: preview_name with capitals, apps: [{repo: you/x, project: X, preview_name: Blog}]}
       - {why: an app on ci-1 with ci_previews off, apps: [{repo: you/x, name: x, project: X, server: ci-1, network: x}]}
       - {why: the same app twice, apps: [{repo: you/x, project: X}, {repo: You/x, project: Y}]}
+      - {why: an app on web-1 without web-1, web_host_address: "", apps: ["{{ rahvo }}"]}
+      - {why: an app on web-1 that builds, apps: ["{{ rahvo | dict2items | rejectattr('key', '==', 'image') | items2dict }}"]}
+      - {why: an app on web-1 without a name, apps: ["{{ rahvo | dict2items | rejectattr('key', '==', 'name') | items2dict }}"]}
+      - {why: an app on web-1 without domains, apps: ["{{ rahvo | dict2items | rejectattr('key', '==', 'domains') | items2dict }}"]}
+      - {why: an app on web-1 on a host it doesn't serve, apps: ["{{ rahvo | combine({'domains': ['www.example.com']}) }}"]}
+      - {why: an app on web-1 with a network, apps: ["{{ rahvo | combine({'network': 'rahvo'}) }}"]}
+      - {why: an app on web-1 with a zone, apps: ["{{ rahvo | combine({'zone': 'example.com'}) }}"]}
+      - {why: web-1 named as ci-1 in Coolify, web_host_coolify_server: ci-1, apps: ["{{ rahvo | combine({'server': 'ci-1'}) }}"]}
       - {why: an entry of preview_apps, apps: [], preview_apps: [{name: x, repository: you/x}]}
   tasks:
     - name: Read the defaults and a setup shaped like production's
@@ -50,6 +62,18 @@
           - "{{ myapp }}"
           - {repo: you/blog, project: Blog, domains: [blog.example.com, www.example.com]}
           - {repo: you/docs, project: Docs, zone: example.dev, domains: [docs.example.dev]}
+
+    # An image app may run on web-1, on its hosts.
+    - name: Check an image app on web-1
+      ansible.builtin.include_role:
+        name: coolify_apps
+        tasks_from: checks
+      vars:
+        web_host_address: "{{ web_host_test_address }}"
+        web_host_zone: rahvo.app
+        coolify_apps:
+          - "{{ site }}"
+          - "{{ rahvo }}"
 
     - name: Check that each wrong setup stops the run
       ansible.builtin.include_tasks: app_checks_wrong.yml

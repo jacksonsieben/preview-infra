@@ -57,6 +57,10 @@ jobs:
         run: ansible-playbook tests/ci_previews_settings.yml
       - name: Previews on ci-1, in Coolify
         run: ansible-playbook tests/ci_previews_coolify.yml
+      - name: Remote servers of Coolify
+        run: ansible-playbook tests/coolify_server.yml
+      - name: Web host settings
+        run: ansible-playbook tests/web_host_settings.yml
       - name: Preview limit
         run: python3 tests/preview_limit.py
       - name: Bot previews

@@ -1,0 +1,194 @@
+---
+# A remote server of the preview host's Coolify (roles/coolify_server), as
+# web-1 uses it: the key line that lets Coolify in, and the preview host's
+# side (tasks/coolify.yml) against a stand-in for `docker exec coolify ...
+# tinker`: each setting goes to web-1's server, Sentinel is turned off, and
+# an application there that builds stops the run. Offline: nothing outside a
+# temporary directory is called or changed.
+#
+#   ansible-playbook tests/coolify_server.yml
+
+- name: web-1 in the preview host's Coolify
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    calls: "{{ lookup('ansible.builtin.file', fake_dir.path ~ '/calls').splitlines() }}"
+    on_web_1: "App\\\\Models\\\\Server::where\\('name', 'web-1'\\)->firstOrFail\\(\\)"
+  tasks:
+    - name: Read the defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../group_vars/all/defaults.yml"
+
+    - name: Read the role's defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../roles/coolify_server/defaults/main.yml"
+
+    # set_fact wins over include_vars; task vars would not.
+    - name: Settle web-1's name, the preview host's address and Coolify's key
+      ansible.builtin.set_fact:
+        coolify_server_name: web-1
+        coolify_server_coolify_address: 100.101.102.103
+        coolify_server_coolify_key: "  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEx coolify-web-1\n"
+
+    - name: Check Coolify's key line and how tinker finds web-1
+      ansible.builtin.assert:
+        that:
+          - coolify_server_key_line == expected
+          - coolify_server_php_lookup == "App\\Models\\Server::where('name', 'web-1')->firstOrFail()"
+        fail_msg: "{{ coolify_server_key_line }} | {{ coolify_server_php_lookup }}"
+      vars:
+        expected: >-
+          from="100.101.102.103",no-agent-forwarding,no-port-forwarding,no-X11-forwarding
+          ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEx preview-infra: Coolify on the preview host
+
+    - name: Make a temporary directory
+      ansible.builtin.tempfile:
+        state: directory
+      register: fake_dir
+
+    # Answers the lookup of the server with the file `server`, the list of
+    # the applications that build with the file `builds`, `changed` to the
+    # Sentinel setting, and `ok` to every other; logs each call, one per
+    # line.
+    - name: Write the stand-in for docker
+      ansible.builtin.copy:
+        dest: "{{ fake_dir.path }}/docker"
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          printf '%s\n' "$*" | tr '\n' ' ' >> "{{ fake_dir.path }}/calls"
+          echo >> "{{ fake_dir.path }}/calls"
+          case "$*" in
+            *'->exists()'*) cat "{{ fake_dir.path }}/server" ;;
+            *standaloneDockers*) cat "{{ fake_dir.path }}/builds" ;;
+            *is_sentinel_enabled*) echo changed ;;
+            *) echo ok ;;
+          esac
+
+    - name: Run the tasks against the stand-in
+      environment:
+        PATH: "{{ fake_dir.path }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+      block:
+        - name: "Answer for: web-1 not in Coolify yet"
+          ansible.builtin.copy:
+            dest: "{{ fake_dir.path }}/{{ item.file }}"
+            content: "{{ item.content }}"
+          loop:
+            - {file: server, content: "missing\n"}
+            - {file: builds, content: "builds:[]\n"}
+            - {file: calls, content: ""}
+
+        - name: web-1 not in Coolify yet
+          ansible.builtin.include_role:
+            name: coolify_server
+            tasks_from: coolify
+          vars: &web_1
+            coolify_server_name: web-1
+            coolify_server_sentinel: false
+            coolify_server_image_only: true
+
+        - name: Check that only the lookup ran
+          ansible.builtin.assert:
+            that:
+              - calls | length == 1
+              - not (coolify_server_found | bool)
+            fail_msg: "Calls: {{ calls }}"
+
+        - name: "Answer for: web-1 in Coolify"
+          ansible.builtin.copy:
+            dest: "{{ fake_dir.path }}/{{ item.file }}"
+            content: "{{ item.content }}"
+          loop:
+            - {file: server, content: "found\n"}
+            - {file: calls, content: ""}
+
+        - name: web-1 in Coolify
+          ansible.builtin.include_role:
+            name: coolify_server
+            tasks_from: coolify
+          vars: *web_1
+
+        - name: Check every setting went to web-1's server
+          ansible.builtin.assert:
+            that:
+              - coolify_server_found | bool
+              - calls | length == 5
+              - calls[1:] | select('search', on_web_1) | list | length == 4
+              - calls | select('search', 'Server::find\\(0\\)') | list == []
+              - calls[1] is search('concurrent_builds = 1;')
+              - calls[2] is search('127.0.0.1:')
+              - calls[3] is search('is_sentinel_enabled = false;')
+              - calls[3] is search('StopSentinel')
+              - calls[4] is search('standaloneDockers')
+            fail_msg: "Calls: {{ calls }}"
+
+        - name: "Answer for: an application on web-1 that builds"
+          ansible.builtin.copy:
+            dest: "{{ fake_dir.path }}/{{ item.file }}"
+            content: "{{ item.content }}"
+          loop:
+            - {file: builds, content: "builds:[\"rahvo-api\"]\n"}
+            - {file: calls, content: ""}
+
+        - name: Check that an application that builds stops the run
+          block:
+            - name: web-1 in Coolify, with an application that builds
+              ansible.builtin.include_role:
+                name: coolify_server
+                tasks_from: coolify
+              vars: *web_1
+
+            - name: Report that it went through
+              ansible.builtin.fail:
+                msg: An application that builds on web-1 was let through.
+          rescue:
+            - name: Check that the check named the application
+              ansible.builtin.assert:
+                that:
+                  - ansible_failed_task.name is search('Check that nothing builds on web-1')
+                  - ansible_failed_result.msg is search('rahvo-api')
+                fail_msg: "{{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('') }}"
+
+        - name: Forget the calls so far
+          ansible.builtin.copy:
+            dest: "{{ fake_dir.path }}/calls"
+            content: ""
+
+        # ci-1 (roles/ci_previews) leaves Sentinel alone and may build.
+        - name: A server whose Sentinel stays as it is, and that may build
+          ansible.builtin.include_role:
+            name: coolify_server
+            tasks_from: coolify
+          vars:
+            coolify_server_name: web-1
+            coolify_server_sentinel: null
+
+        - name: Check that neither Sentinel nor the builds were touched
+          ansible.builtin.assert:
+            that: calls | length == 3
+            fail_msg: "Calls: {{ calls }}"
+
+        - name: Check that Sentinel can't be turned on
+          block:
+            - name: A server with Sentinel on
+              ansible.builtin.include_role:
+                name: coolify_server
+                tasks_from: coolify
+              vars:
+                coolify_server_name: web-1
+                coolify_server_sentinel: true
+
+            - name: Report that it went through
+              ansible.builtin.fail:
+                msg: Sentinel on was let through.
+          rescue:
+            - name: Check that the settings check stopped it
+              ansible.builtin.assert:
+                that: ansible_failed_task.name is search('Check the Sentinel setting')
+                fail_msg: "{{ ansible_failed_task.name }}"
+      always:
+        - name: Remove the temporary directory
+          ansible.builtin.file:
+            path: "{{ fake_dir.path }}"
+            state: absent

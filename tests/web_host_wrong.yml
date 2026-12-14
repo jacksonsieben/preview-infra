@@ -1,0 +1,22 @@
+---
+# One wrong setup of tests/web_host_settings.yml: the checks must fail on it.
+- name: "Check {{ case.why }}"
+  block:
+    - name: "Run the checks on {{ case.why }}"
+      ansible.builtin.include_role:
+        name: web_host
+        tasks_from: checks
+      vars:
+        web_host_zone: "{{ case.web_host_zone | default('rahvo.app') }}"
+        # The zone's own name by default, so a wrong zone fails for that alone.
+        web_host_hostnames: "{{ case.web_host_hostnames | default([case.web_host_zone | default('rahvo.app')]) }}"
+        web_host_access_emails: "{{ case.web_host_access_emails | default(['you@example.com']) }}"
+        web_host_tunnel_name: "{{ case.web_host_tunnel_name | default('web-1') }}"
+
+    - name: "Remember that {{ case.why }} passed"
+      ansible.builtin.set_fact:
+        web_host_passed: "{{ web_host_passed | default([]) + [case.why] }}"
+  rescue:
+    - name: "Report that {{ case.why }} stops the run"
+      ansible.builtin.debug:
+        msg: "ok: {{ case.why }} stops the run"

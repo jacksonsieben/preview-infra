@@ -4,10 +4,15 @@
 # on the zone's wildcard that uses it. Anything on the wildcard, including a
 # preview Coolify has just created, asks for a login (a one-time PIN sent to
 # one of those addresses) before Cloudflare lets the request reach the tunnel.
+#
+# The web host (roles/web_host) puts its own hostnames behind Access with
+# these tasks too: its access_zone names the application (`name`) and lists
+# the hostnames (`destinations`) in place of the wildcard.
 
-- name: "Cloudflare Access for {{ access_zone.wildcard }}"
+- name: "Cloudflare Access for {{ access_zone.destinations | default([access_zone.wildcard]) | join(', ') }}"
   vars:
-    access_name: "preview-infra: {{ access_zone.zone }} previews"
+    access_name: "{{ access_zone.name | default('preview-infra: ' ~ access_zone.zone ~ ' previews') }}"
+    access_destinations: "{{ access_zone.destinations | default([access_zone.wildcard]) }}"
     access_emails: "{{ access_zone.access_emails | sort }}"
     access_headers:
       Authorization: "Bearer {{ cloudflare_api_token }}"
@@ -73,10 +78,8 @@
         body:
           name: "{{ access_name }}"
           type: self_hosted
-          domain: "{{ access_zone.wildcard }}"
-          destinations:
-            - type: public
-              uri: "{{ access_zone.wildcard }}"
+          domain: "{{ access_destinations | first }}"
+          destinations: "{{ access_destinations | map('community.general.dict_kv', 'uri') | map('combine', {'type': 'public'}) | list }}"
           session_duration: "{{ preview_access_session_duration }}"
           app_launcher_visible: false
           policies:
@@ -90,7 +93,8 @@
       changed_when: true
       when: >-
         not access_app
-        or access_app.domain | default('') != access_zone.wildcard
+        or access_app.domain | default('') != access_destinations | first
+        or access_app.destinations | default([], true) | map(attribute='uri', default='') | list != access_destinations
         or access_app.session_duration | default('') != preview_access_session_duration
         or access_app.policies | default([], true) | map(attribute='id') | list != [access_policy_id]
 

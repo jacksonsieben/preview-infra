@@ -1,0 +1,6 @@
+---
+# Reloaded, never restarted.
+- name: Reload sshd for Coolify
+  ansible.builtin.systemd_service:
+    name: "{{ coolify_server_sshd_service }}"
+    state: reloaded

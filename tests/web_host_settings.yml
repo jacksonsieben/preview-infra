@@ -1,0 +1,84 @@
+---
+# The settings of the web host (roles/web_host): its tunnel's routes, its
+# Access application, and the checks that stop a run before anything changes.
+# Offline: no API call, nothing changed, and group_vars/all/local.yml is not
+# read.
+#
+#   ansible-playbook tests/web_host_settings.yml
+
+- name: Web host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/defaults.yml
+    - ../roles/web_host/defaults/main.yml
+  vars:
+    wrong:
+      - {why: no zone, web_host_zone: ""}
+      - {why: the preview host's domain, web_host_zone: example.com}
+      - {why: a zone of preview_zones, web_host_zone: Example.dev}
+      - {why: a zone of ci-1's previews, web_host_zone: example.org}
+      - {why: a host off the zone, web_host_hostnames: [rahvo.app, rahvo.app.evil.com]}
+      - {why: a host of production_hostnames, web_host_hostnames: [rahvo.app, main.rahvo.app]}
+      - {why: no Access e-mail, web_host_access_emails: []}
+      - {why: ci-1's tunnel, web_host_tunnel_name: ci-1-previews}
+      - {why: the preview host's tunnel, web_host_tunnel_name: preview-host}
+  tasks:
+    # set_fact wins over vars_files; play vars would not.
+    - name: Settle a setup shaped like production's, with web-1 on rahvo.app
+      ansible.builtin.set_fact:
+        domain: example.com
+        production_hostnames: [example.com, main.rahvo.app]
+        preview_access_emails: [you@example.com]
+        preview_zones: [{zone: Example.dev}]
+        ci_previews_enabled: true
+        ci_previews_zones: [example.org]
+        web_host_zone: Rahvo.app
+
+    - name: Check web-1's tunnel routes
+      ansible.builtin.assert:
+        that: web_host_ingress == expected
+        fail_msg: "Routes: {{ web_host_ingress }}"
+      vars:
+        expected:
+          - {hostname: rahvo.app, service: "http://127.0.0.1:80"}
+          - {service: "http_status:404"}
+
+    - name: Check web-1's routes with a second host
+      ansible.builtin.assert:
+        that: web_host_ingress == expected
+        fail_msg: "Routes: {{ web_host_ingress }}"
+      vars:
+        web_host_hostnames: [rahvo.app, WWW.rahvo.app, rahvo.app]
+        expected:
+          - {hostname: rahvo.app, service: "http://127.0.0.1:80"}
+          - {hostname: www.rahvo.app, service: "http://127.0.0.1:80"}
+          - {service: "http_status:404"}
+
+    - name: Check web-1's Access application
+      ansible.builtin.assert:
+        that:
+          - web_host_access_zone.zone == 'rahvo.app'
+          - "web_host_access_zone.name == 'preview-infra: web-1 (rahvo.app)'"
+          - web_host_access_zone.destinations == ['rahvo.app']
+          - web_host_access_zone.access_emails == ['you@example.com']
+          - web_host_taken_zones | sort == ['example.com', 'example.dev', 'example.org']
+        fail_msg: "{{ web_host_access_zone }} | {{ web_host_taken_zones }}"
+
+    - name: Check a setup shaped like production's
+      ansible.builtin.include_role:
+        name: web_host
+        tasks_from: checks
+
+    - name: Check that each wrong setup stops the run
+      ansible.builtin.include_tasks: web_host_wrong.yml
+      loop: "{{ wrong }}"
+      loop_control:
+        loop_var: case
+        label: "{{ case.why }}"
+
+    - name: Report the result
+      ansible.builtin.assert:
+        that: web_host_passed | default([]) | length == 0
+        fail_msg: "These were let through: {{ web_host_passed | default([]) }}"

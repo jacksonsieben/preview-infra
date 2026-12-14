@@ -140,7 +140,7 @@
           - play.hosts == 'web'
           - play.gather_facts == false
           - play.pre_tasks[0]['ansible.builtin.meta'] == 'end_host'
-          - play.pre_tasks[0].when == 'not (rahvo_backup_enabled | bool)'
+          - play.pre_tasks[0].when == 'not (rahvo_backup_enabled | bool) or not web_host_address'
           - play.roles == ['rahvo_backup']
         fail_msg: "{{ play | to_json }}"
       vars:
