@@ -6,7 +6,12 @@
 # cache carries over to the next job.
 services:
   runner:
-    image: {{ github_runner_image }}
+    # GitHub's image, or the entry's image with toolchains (github_runners).
+    image: ${RUNNER_IMAGE:-{{ github_runner_image }}}
+    # The entry's cpu_quota, 0 for none. The slice already enforces it; here
+    # cargo, Gradle and others see it, and start as many processes as that
+    # instead of one per CPU of the host.
+    cpus: ${RUNNER_CPUS:-0}
 {% if github_runner_docker %}
     # The runner comes up first, so the externals volume gets its files, and
     # waits for the Docker daemon before it takes a job.

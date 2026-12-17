@@ -9,6 +9,12 @@ github_runner_image: ghcr.io/actions/actions-runner:latest
 github_runner_dind_image: docker:dind
 github_runner_update_schedule: "*-*-* 04:30"
 
+# Runner images with toolchains, for `image:` in github_runners: each one is
+# files/images/<name>/Dockerfile, built on the host from github_runner_image.
+# `localhost/` keeps Docker from ever looking for them in a registry.
+github_runner_toolchain_images:
+  ci-x86: localhost/preview-infra/runner-ci-x86:latest
+
 # A job's network: empty, compose's default bridge (br-<id>). Set, a bridge
 # named <prefix><8 hex digits> that ci_host's nftables rules keep to the
 # internet (README, Second CI host (ci-2)). At most 7 characters: a Linux
@@ -53,7 +59,9 @@ github_runner_groups: >-
         'base': base,
         'target': 'repos/' ~ (r.repo | default('')),
         'instances': r.instances | default(1) | int,
-        'labels': (github_runner_labels + (r.labels | default([]) | list)) | unique | list,
+        'labels': ((github_runner_labels if r.shared_labels | default(true) | bool else [])
+                   + (r.labels | default([]) | list)) | unique | list,
+        'image': r.image | default('') | string,
         'slice': 'github_runner-' ~ (base | lower | regex_replace('[^a-z0-9]', '_')) ~ '.slice',
         'cpu_quota': r.cpu_quota | default('') | string,
         'memory_max': r.memory_max | default('') | string}] -%}
@@ -65,6 +73,7 @@ github_runner_groups: >-
         'target': target,
         'instances': github_runner_instances | int,
         'labels': github_runner_labels,
+        'image': '',
         'slice': github_runner_slice,
         'cpu_quota': '',
         'memory_max': ''}] -%}
@@ -73,14 +82,17 @@ github_runner_groups: >-
   {{ ns.items }}
 
 # One entry per systemd instance (github-runner@<name>.service): its target,
-# labels and slice. <name> is <owner>-<repo>-<n>, or <owner>-<repo>-<runner>-<n>
+# labels and slice and, when its entry sets them, its cpu_quota and its image
+# with toolchains. <name> is <owner>-<repo>-<n>, or <owner>-<repo>-<runner>-<n>
 # with github_runners.
 github_runner_instance_settings: >-
   {%- set ns = namespace(items={}) -%}
   {%- for group in github_runner_groups -%}
   {%- for n in range(1, group.instances + 1) -%}
   {%- set ns.items = ns.items | combine({group.base ~ '-' ~ n: {
-        'target': group.target, 'labels': group.labels, 'slice': group.slice}}) -%}
+        'target': group.target, 'labels': group.labels, 'slice': group.slice}
+        | combine({'cpu_quota': group.cpu_quota} if group.cpu_quota else {})
+        | combine({'image': github_runner_toolchain_images.get(group.image, '')} if group.image else {})}) -%}
   {%- endfor -%}
   {%- endfor -%}
   {{ ns.items }}
@@ -91,6 +103,10 @@ github_runner_wanted: >-
 # The slices of github_runners' groups, inside github_runner_slice.
 github_runner_child_slices: >-
   {{ github_runner_groups | rejectattr('slice', 'eq', github_runner_slice) | list }}
+
+# The toolchain images in use (keys of github_runner_toolchain_images).
+github_runner_images_used: >-
+  {{ github_runner_groups | map(attribute='image') | select | unique | list }}
 
 # The private repositories the runners serve, checked before they start.
 github_runner_lookup_repos: >-

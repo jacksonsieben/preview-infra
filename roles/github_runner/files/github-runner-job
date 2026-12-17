@@ -95,6 +95,12 @@ def size_gb(path):
     return total / 1e9
 
 
+def container_cpus(quota):
+    """A systemd CPUQuota (150%) as Docker's number of CPUs (1.5). Docker
+    refuses more than the host has; 0 is no limit."""
+    return f"{min(int(quota.rstrip('%') or 0) / 100, os.cpu_count() or 1):g}"
+
+
 def fresh_dir(path, uid, empty):
     if empty and os.path.exists(path):
         shutil.rmtree(path)
@@ -136,8 +142,8 @@ def main():
     entry = config["instances"].get(instance)
     if entry is None:
         raise Refused(f"{instance} is not in {CONFIG_DIR}/config.json")
-    # An instance is its target alone, or its target with its own labels and
-    # systemd slice (github_runners).
+    # An instance is its target alone, or its target with its own labels,
+    # systemd slice, CPU quota and image (github_runners).
     if isinstance(entry, str):
         entry = {"target": entry}
     target = entry["target"]
@@ -163,7 +169,8 @@ def main():
     # The job network's bridge, when compose.yml names it: <prefix><id>.
     bridge_id = hashlib.sha256(project.encode()).hexdigest()[:8]
     env = dict(os.environ, RUNNER_WORK=work, RUNNER_TOOL_CACHE_DIR=tool_cache, RUNNER_SLICE=cgroup_slice,
-               RUNNER_BRIDGE_ID=bridge_id)
+               RUNNER_BRIDGE_ID=bridge_id, RUNNER_IMAGE=entry.get("image", ""),
+               RUNNER_CPUS=container_cpus(entry.get("cpu_quota", "")))
     down = compose + ["down", "--volumes", "--remove-orphans", "--timeout", "10"]
     # Leftovers of a job cut short (crash, power loss).
     subprocess.run(down, env=env, check=False)

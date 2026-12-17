@@ -1,8 +1,36 @@
 #!/usr/bin/env bash
 # Managed by Ansible (preview-infra). Pulls the runner images again, so the next
 # jobs get GitHub's current runner, and removes the versions they replaced once
-# no container uses them. Other images are left alone.
+# no container uses them. Other images are left alone. The images with
+# toolchains (github_runner_toolchain_images) are built again on top; with
+# --build-only, which the playbook uses, nothing else is done.
 set -euo pipefail
+
+# Only when GitHub's image or the Dockerfile changed since the last build, so a
+# pruned build cache does not mean downloading several GB again.
+build() { # <tag> <directory>
+  local base source
+  base=$(docker image inspect --format '{% raw %}{{ .Id }}{% endraw %}' {{ github_runner_image | quote }})
+  source=$({ echo "$base"; cat "$2/Dockerfile"; } | sha256sum | cut -d ' ' -f 1)
+  if [ "$(docker image inspect --format '{% raw %}{{ index .Config.Labels "preview-infra.runner-image" }}{% endraw %}' "$1" 2>/dev/null)" = "$source" ]; then
+    return 0
+  fi
+  docker build --quiet --build-arg BASE_IMAGE={{ github_runner_image | quote }} \
+    --label "preview-infra.runner-image=$source" --tag "$1" "$2" >/dev/null
+  echo "Built $1"
+}
+
+build_images() {
+  :
+{% for name in github_runner_images_used %}
+  build {{ github_runner_toolchain_images[name] | quote }} {{ (github_runner_config_dir ~ '/images/' ~ name) | quote }}
+{% endfor %}
+}
+
+if [ "${1:-}" = --build-only ]; then
+  build_images
+  exit 0
+fi
 
 {% set images = [github_runner_image] + ([github_runner_dind_image] if github_runner_docker else []) %}
 current=""
@@ -10,6 +38,14 @@ current=""
 docker pull --quiet {{ image | quote }} >/dev/null
 current+="$(docker image inspect --format '{% raw %}{{ .Id }}{% endraw %}' {{ image | quote }})"$'\n'
 {% endfor %}
+build_images
+
+# An image built here has no repository digest; its label tells it apart.
+for id in $(docker images --quiet --no-trunc --filter dangling=true --filter label=preview-infra.runner-image | sort -u); do
+  if docker image rm "$id" >/dev/null 2>&1; then
+    echo "Removed $id"
+  fi
+done
 
 # A replaced version loses its tag but keeps its repository digest. An image
 # pinned by digest (repo@sha256:...) has no tag either: the configured ones are

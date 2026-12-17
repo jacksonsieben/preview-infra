@@ -94,14 +94,57 @@
             target: repos/owner/example
             labels: [self-hosted, linux, ARM64, ci-1, ci-heavy]
             slice: github_runner-owner_example_heavy.slice
-          owner-example-light-1:
+          owner-example-light-1: &light
             target: repos/owner/example
             labels: [self-hosted, linux, ARM64, ci-1, ci-light]
             slice: github_runner-owner_example_light.slice
-          owner-example-light-2:
+            cpu_quota: 50%
+          owner-example-light-2: *light
+
+    # The laptop's only runner for a repository whose CI left it: x86 builds,
+    # and nothing that still asks for preview-host.
+    - name: Check an x86 runner with toolchains and labels of its own
+      ansible.builtin.assert:
+        that:
+          - github_runner_instance_settings == expected
+          - github_runner_images_used == ['ci-x86']
+        fail_msg: "Instances: {{ github_runner_instance_settings }}"
+      vars:
+        github_runners:
+          - {repo: owner/example, name: x86, labels: [self-hosted, X64, ci-x86], shared_labels: false,
+             image: ci-x86, cpu_quota: 400%, memory_max: 8G}
+        expected:
+          owner-example-x86-1:
             target: repos/owner/example
-            labels: [self-hosted, linux, ARM64, ci-1, ci-light]
-            slice: github_runner-owner_example_light.slice
+            labels: [self-hosted, X64, ci-x86]
+            slice: github_runner-owner_example_x86.slice
+            cpu_quota: 400%
+            image: localhost/preview-infra/runner-ci-x86:latest
+
+    - name: Check that every image with toolchains has its Dockerfile, on the runner's base
+      ansible.builtin.assert:
+        that:
+          - dockerfile is search('(?m)^FROM \$\{BASE_IMAGE\}$')
+          - dockerfile is search('(?m)^USER runner$')
+          - github_runner_toolchain_images[item] is match('localhost/')
+        fail_msg: "{{ item }}: {{ dockerfile }}"
+      vars:
+        dockerfile: "{{ lookup('ansible.builtin.file', '../roles/github_runner/files/images/' ~ item ~ '/Dockerfile') }}"
+      loop: "{{ github_runner_toolchain_images.keys() | list }}"
+
+    - name: Render the image update script, with and without an image with toolchains
+      ansible.builtin.assert:
+        that:
+          - (rendered is search(build_line)) == (item | length > 0)
+          - github_runner_images_used | length == item | length
+        fail_msg: "{{ rendered }}"
+      vars:
+        github_runners: "{{ item }}"
+        build_line: "(?m)^  build localhost/preview-infra/runner-ci-x86:latest /etc/github-runner/images/ci-x86$"
+        rendered: "{{ lookup('ansible.builtin.template', '../roles/github_runner/templates/github-runner-update.j2') }}"
+      loop:
+        - []
+        - [{repo: owner/example, name: x86, image: ci-x86}]
 
     - name: Check that colliding runners of the list are refused
       ansible.builtin.assert:
@@ -247,6 +290,8 @@
           - rendered is not search('networks:')
           - rendered is not search('dns:')
           - rendered is not search('RUNNER_BRIDGE_ID')
+          - "(rendered | from_yaml).services.runner.image == '${RUNNER_IMAGE:-' ~ github_runner_image ~ '}'"
+          - (rendered | from_yaml).services.runner.cpus == '${RUNNER_CPUS:-0}'
         fail_msg: "{{ rendered }}"
       vars:
         rendered: "{{ lookup('ansible.builtin.template', '../roles/github_runner/templates/compose.yml.j2') }}"

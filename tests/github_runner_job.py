@@ -11,7 +11,7 @@ runner groups closed to public ones) get a runner, before every registration
 and while the runner waits or runs, that the just-in-time config reaches only
 `compose up`, that the registration is removed when the job ends or the
 service stops, the tool cache modes, and the runners of github_runners, each
-with its own labels and slice.
+with its own labels, slice, image and CPU limit.
 """
 import json
 import os
@@ -37,7 +37,9 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "jit": os.environ.get("ACTIONS_RUNNER_INPUT_JITCONFIG"),
                           "slice": os.environ.get("RUNNER_SLICE"),
-                          "bridge": os.environ.get("RUNNER_BRIDGE_ID")}) + "\n")
+                          "bridge": os.environ.get("RUNNER_BRIDGE_ID"),
+                          "image": os.environ.get("RUNNER_IMAGE"),
+                          "cpus": os.environ.get("RUNNER_CPUS")}) + "\n")
 marker = os.environ["FAKE_DOCKER_LOG"] + ".down"
 if args[:1] == ["info"]:
     print(os.environ["FAKE_DOCKER_ROOT"])
@@ -149,6 +151,13 @@ class Job:
                           "you-private-light-1": {"target": "repos/you/private",
                                                   "labels": ["self-hosted", "ARM64", "ci-1", "ci-light"],
                                                   "slice": "github_runner-you_private_light.slice"},
+                          "you-private-x86-1": {"target": "repos/you/private",
+                                                "labels": ["self-hosted", "X64", "ci-x86"],
+                                                "slice": "github_runner-you_private_x86.slice",
+                                                "cpu_quota": "50%", "image": "localhost/x86:latest"},
+                          "you-private-huge-1": {"target": "repos/you/private", "labels": ["self-hosted"],
+                                                 "slice": "github_runner-you_private_huge.slice",
+                                                 "cpu_quota": "9999900%"},
                           "you-public-light-1": {"target": "repos/you/public", "labels": ["ci-light"],
                                                  "slice": "github_runner-you_public_light.slice"}},
             "labels": ["self-hosted", "linux", "x64", "preview-host"],
@@ -220,6 +229,8 @@ def main():
         check(TOKEN not in out and JIT not in out, "neither the token nor the config is printed", out)
         check({c["slice"] for c in job.docker() if "compose" in c["args"]} == {"github_runner.slice"},
               "its containers go into the shared slice")
+        check({(c["image"], c["cpus"]) for c in job.docker() if "compose" in c["args"]} == {("", "0")},
+              "with GitHub's image and no CPU limit of its own")
         bridges = {c["bridge"] for c in job.docker() if "compose" in c["args"]}
         check(len(bridges) == 1 and re.fullmatch(r"[0-9a-f]{8}", next(iter(bridges)) or ""),
               "its network's bridge gets one 8-digit id (RUNNER_BRIDGE_ID)", bridges)
@@ -323,6 +334,17 @@ def main():
         check(os.path.isdir(os.path.join(job.data_dir, "you-private-light-1", "work"))
               and os.path.isdir(os.path.join(job.data_dir, "you-private-light-1", "tool-cache")),
               "it has its own work directory and tool cache")
+        api.reset()
+        rc, out = job.run("you-private-x86-1")
+        post = api.calls("POST")
+        check(rc == 0 and post and post[0][3]["labels"] == ["self-hosted", "X64", "ci-x86"],
+              "an x86 runner registers with its own labels only", out)
+        check({(c["image"], c["cpus"]) for c in job.docker() if "compose" in c["args"]}
+              == {("localhost/x86:latest", "0.5")}, "in its image, with its CPU quota as Docker's cpus")
+        api.reset()
+        rc, out = job.run("you-private-huge-1")
+        check({c["cpus"] for c in job.docker() if "compose" in c["args"]} == {str(os.cpu_count())},
+              "a quota past the host's CPUs becomes all of them", out)
         api.reset()
         rc, out = job.run("you-public-light-1")
         check(rc == REFUSED and "is not private" in out and not api.calls("POST"),

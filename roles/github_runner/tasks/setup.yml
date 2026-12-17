@@ -50,10 +50,14 @@
       - item.instances | default(1) | int >= 1
       - item.cpu_quota | default('') | string is match('^([0-9]+%)?$')
       - item.memory_max | default('') | string is match('^([0-9]+[KMGT]?)?$')
+      - item.image | default('') == '' or item.image in github_runner_toolchain_images
+      - item.shared_labels | default(true) | bool or 'self-hosted' in item.labels | default([])
     fail_msg: >-
       Each entry of github_runners (ci_host_runners) needs repo (owner/name)
       and name (lowercase letters, digits, _), and may have labels (a list),
-      instances (1 or more), cpu_quota (e.g. 50%) and memory_max (e.g. 2G).
+      instances (1 or more), cpu_quota (e.g. 50%), memory_max (e.g. 2G), image
+      ({{ github_runner_toolchain_images.keys() | join(', ') }}) and
+      shared_labels (false: only the entry's labels, with self-hosted among them).
     quiet: true
   loop: "{{ github_runners }}"
   loop_control:
@@ -261,6 +265,29 @@
   loop: "{{ [github_runner_image] + ([github_runner_dind_image] if github_runner_docker else []) }}"
   register: github_runner_pull
   changed_when: "'Downloaded newer image' in github_runner_pull.stdout"
+
+- name: Create the directories of the runner images with toolchains
+  ansible.builtin.file:
+    path: "{{ github_runner_config_dir }}/images/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ github_runner_images_used }}"
+
+- name: Write the Dockerfiles of the runner images with toolchains
+  ansible.builtin.copy:
+    src: "images/{{ item }}/Dockerfile"
+    dest: "{{ github_runner_config_dir }}/images/{{ item }}/Dockerfile"
+    mode: "0644"
+  loop: "{{ github_runner_images_used }}"
+
+# The first build downloads several GB and takes a while; after that only a new
+# base image or Dockerfile builds again. A running job keeps the image it started with.
+- name: Build the runner images with toolchains
+  ansible.builtin.command:
+    cmd: /usr/local/bin/github-runner-update --build-only
+  register: github_runner_build
+  changed_when: "'Built ' in github_runner_build.stdout"
+  when: github_runner_images_used | length > 0
 
 - name: Apply systemd changes before starting the runners
   ansible.builtin.meta: flush_handlers

@@ -96,6 +96,20 @@ coolify_apps:
 #   - your-user/private-repo
 # github_runner_instances: 1
 # github_runner_token_ref: op://Ansible/GitHub runner token/credential
+#
+# Or one runner for x86 desktop and Android builds only (README, An x86 runner
+# with toolchains), instead of github_runner_repos. The shared limits have to
+# be at least the entry's.
+# github_runner_cpu_quota: 400%
+# github_runner_memory_max: 8G
+# github_runners:
+#   - repo: your-user/private-repo
+#     name: x86
+#     labels: [self-hosted, X64, ci-x86]
+#     shared_labels: false
+#     image: ci-x86
+#     cpu_quota: 400%
+#     memory_max: 8G
 
 # Running on another machine over SSH: put it in inventory/hosts.yml.
 
