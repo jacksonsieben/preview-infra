@@ -1,7 +1,18 @@
 ---
+- name: Local configuration
+  import_playbook: local_config.yml
+
 - name: Preview host
   hosts: preview
   become: true
+  # The local configuration (README, Local configuration): a file, or a folder
+  # with one file per group, every one of them read for every host.
+  vars_files: &local_config
+    - ["{{ local_config_path | default('/dev/null') }}/all.yml", "{{ local_config_path | default('/dev/null') }}"]
+    - ["{{ local_config_path | default('/dev/null') }}/preview.yml", /dev/null]
+    - ["{{ local_config_path | default('/dev/null') }}/ci.yml", /dev/null]
+    - ["{{ local_config_path | default('/dev/null') }}/web.yml", /dev/null]
+    - ["{{ local_config_path | default('/dev/null') }}/ci_2.yml", /dev/null]
   pre_tasks:
     - name: Check the settings
       ansible.builtin.assert:
@@ -9,9 +20,9 @@
           - domain != 'example.com'
           - cloudflare_api_token | length > 0
         fail_msg: >-
-          Set your domain and secrets first: cp local.example.yml
-          group_vars/all/local.yml, edit it, and set CLOUDFLARE_API_TOKEN or
-          cloudflare_api_token_ref (README, Step 2).
+          Set `domain` in your local configuration, and CLOUDFLARE_API_TOKEN in
+          the environment or cloudflare_api_token_ref in the configuration
+          (README, Step 2).
         quiet: true
       no_log: true
 
@@ -64,12 +75,13 @@
   hosts: ci
   become: true
   gather_facts: false
+  vars_files: *local_config
   pre_tasks:
     - name: Skip the remote host without an address
       ansible.builtin.debug:
         msg: >-
           {{ inventory_hostname }} skipped: set ci_host_address in
-          group_vars/all/local.yml (README, Remote host (ci-1)).
+          your local configuration (README, Remote host (ci-1)).
       when: not ci_host_address
 
     - name: Stop here without an address
@@ -109,12 +121,13 @@
   hosts: web
   become: true
   gather_facts: false
+  vars_files: *local_config
   pre_tasks:
     - name: Skip the web host without an address
       ansible.builtin.debug:
         msg: >-
           {{ inventory_hostname }} skipped: set web_host_address in
-          group_vars/all/local.yml (README, Web host (web-1)).
+          your local configuration (README, Web host (web-1)).
       when: not web_host_address
 
     - name: Stop here without an address
@@ -168,6 +181,7 @@
   hosts: ci_2
   become: true
   gather_facts: false
+  vars_files: *local_config
   vars:
     # The prefix of the job networks' bridges: the firewall (ci_host) and the
     # runner's compose file (github_runner) must agree. Under `br-`, because
@@ -181,7 +195,7 @@
       ansible.builtin.debug:
         msg: >-
           {{ inventory_hostname }} skipped: set ci_2_address in
-          group_vars/all/local.yml (README, Second CI host (ci-2)).
+          your local configuration (README, Second CI host (ci-2)).
       when: not ci_2_address
 
     - name: Stop here without an address
@@ -248,6 +262,7 @@
   hosts: web
   become: true
   gather_facts: false
+  vars_files: *local_config
   pre_tasks:
     - name: Stop here while the backup is off
       ansible.builtin.meta: end_host

@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""The local configuration: a private repository with one file per group.
+
+    local-config fetch <owner>/<repo> <folder>   download it with gh
+    local-config check [--secrets] <path>        does this clone accept it?
+    local-config split <local.yml> <folder>      the repository's first files
+
+The files are all.yml (required) and one per group of inventory/hosts.yml.
+Every file is read for every host: which file a setting is in only says what
+it is about, so a setting is in one file only. `check` and `split` take the
+schema version this clone needs (local_schema_required) from its
+group_vars/all/defaults.yml.
+
+Runs on the machine that runs the playbook (roles/local_config), never on a
+host. It prints names of settings, never their values.
+"""
+import argparse
+import io
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+try:
+    import yaml
+except ImportError:
+    sys.exit("PyYAML is missing: run this with the Python that runs Ansible (ansible --version shows it).")
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+DEFAULTS = os.path.join(ROOT, "group_vars/all/defaults.yml")
+
+# all.yml and the groups of inventory/hosts.yml. The plays list the same files
+# in vars_files (tests/local_config.py compares the three).
+FILES = ["all.yml", "preview.yml", "ci.yml", "web.yml", "ci_2.yml"]
+
+# Where `split` puts each setting; the rest goes in all.yml.
+PREFIXES = [
+    ("ci_2_", "ci_2.yml"),
+    ("ci_host_", "ci.yml"),
+    ("ci_previews_", "ci.yml"),
+    ("web_host_", "web.yml"),
+    ("rahvo_backup_", "web.yml"),
+    ("coolify_", "preview.yml"),
+    ("github_runner", "preview.yml"),
+]
+
+# The settings that find the configuration: they can't be in it.
+POINTERS = {"local_config", "local_config_repo", "local_config_dir", "local_config_path"}
+
+SECRET_NAME = re.compile(r"(token|password|secret|api_key|private_key|preview_code|ntfy_topic)$", re.I)
+SECRET_VALUE = re.compile(
+    r"gh[pousr]_\w{20,}|github_pat_\w{20,}|tskey-\w+-\w+|AGE-SECRET-KEY-1|ops_ey\w{20,}|-----BEGIN [A-Z ]*PRIVATE KEY"
+)
+COMMENTED = re.compile(r"^\s*#\s*(\w+)\s*:\s*(.*)$")
+TOP_LEVEL = re.compile(r"^([A-Za-z_]\w*)\s*:(\s|$)")
+
+
+class Problem(Exception):
+    pass
+
+
+class Loader(yaml.SafeLoader):
+    """Reads Ansible's own tags (!vault, !unsafe) as None: not a plain value."""
+
+
+Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
+def load(text, name):
+    try:
+        data = yaml.load(text, Loader=Loader)
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f", line {mark.line + 1}" if mark else ""
+        raise Problem(f"{name} is not valid YAML{where}.")
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise Problem(f"{name} is not a list of settings (name: value).")
+    return data
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Problem(f"Can't read {path}: {getattr(e, 'strerror', None) or 'not a text file'}.")
+
+
+def write(path, text):
+    """Replaces the file in one step, readable by this user only."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".new-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+# --- fetch -----------------------------------------------------------------
+
+
+def gh(repo, *args):
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    try:
+        done = subprocess.run(["gh", "api", *args], capture_output=True, env=env, timeout=60)
+    except FileNotFoundError:
+        raise Problem("gh (GitHub CLI) is not installed here. Install it and run `gh auth login`.")
+    except subprocess.TimeoutExpired:
+        raise Problem("GitHub did not answer in 60 seconds.")
+    if done.returncode == 0:
+        return done.stdout
+    error = done.stderr.decode(errors="replace").strip()
+    if done.returncode == 4 or "HTTP 401" in error:
+        raise Problem("gh is not logged in to GitHub for this user. Run `gh auth login`.")
+    if "HTTP 404" in error:
+        raise Problem(f"{repo} does not exist, or the account gh is logged in with can't read it.")
+    raise Problem(f"gh failed: {error.splitlines()[-1] if error else f'exit code {done.returncode}'}")
+
+
+def fetch(repo, folder):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise Problem(f"local_config_repo is '{repo}': write it as <owner>/<repo>.")
+    if gh(repo, f"repos/{repo}", "--jq", ".private").strip() != b"true":
+        raise Problem(f"{repo} is a public repository. Make it private: it holds your addresses and hostnames.")
+    commit = gh(repo, f"repos/{repo}/commits/HEAD", "--jq", ".sha").decode().strip()
+    files = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(gh(repo, f"repos/{repo}/tarball/{commit}")), mode="r:gz") as tar:
+            for member in tar:
+                # <owner>-<repo>-<commit>/<name>: the files at the top only.
+                name = member.name.partition("/")[2]
+                if member.isfile() and "/" not in name and name.endswith((".yml", ".yaml")):
+                    files[name] = tar.extractfile(member).read().decode()
+    except (tarfile.TarError, EOFError, OSError, UnicodeDecodeError):
+        raise Problem(f"The download of {repo} is not readable. Run the playbook again.")
+    # Before the last download is replaced: a misspelt name would be lost.
+    unknown_files(files)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for name in FILES:
+        path = os.path.join(folder, name)
+        if name in files:
+            write(path, files[name])
+        elif os.path.lexists(path):
+            os.unlink(path)
+    print(f"{repo} at {commit[:7]}")
+
+
+def unknown_files(names):
+    unknown = sorted(set(names) - set(FILES))
+    if unknown:
+        raise Problem(f"{', '.join(unknown)}: no such group. The files are {', '.join(FILES)}.")
+
+
+# --- check -----------------------------------------------------------------
+
+
+def required_schema():
+    return load(read(DEFAULTS), "defaults.yml")["local_schema_required"]
+
+
+def schema_problem(found, required):
+    if found is None:
+        return (
+            f"local_schema is missing: this clone needs `local_schema: {required}`. Compare your configuration "
+            "with the versions in the README, then add that line to all.yml."
+        )
+    if type(found) is not int:
+        return f"local_schema is not a number: write `local_schema: {required}`."
+    if found < required:
+        return (
+            f"local_schema is {found} and this clone needs {required}: the configuration is missing a change. "
+            "Merge the pull request open in your configuration repository, or see the versions in the README."
+        )
+    if found > required:
+        return f"local_schema is {found} and this clone needs {required}: the clone is behind. Run `git pull`."
+    return None
+
+
+def plain_secrets(value, name=""):
+    """Names of the settings whose value is a secret written out."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from plain_secrets(item, str(key))
+    elif isinstance(value, list):
+        for item in value:
+            yield from plain_secrets(item, name)
+    elif value not in (None, "") and not isinstance(value, bool):
+        text = str(value)
+        if SECRET_VALUE.search(text) or (
+            SECRET_NAME.search(name) and "{{" not in text and not text.startswith("op://")
+        ):
+            yield name
+
+
+def secrets(text, data):
+    found = list(plain_secrets(data))
+    for line in text.splitlines():
+        comment = COMMENTED.match(line)
+        if comment:
+            value = comment[2].split(" #")[0].strip().strip("\"'")
+            found += [f"{name} (in a comment)" for name in plain_secrets({comment[1]: value})]
+        elif line.lstrip().startswith("#") and SECRET_VALUE.search(line):
+            found.append("a comment")
+    return found
+
+
+def secrets_problem(name, found):
+    return (
+        f"{name} has a secret written out: {', '.join(dict.fromkeys(found))}. Keep it in 1Password or in an "
+        "environment variable, and refer to it here (README, Secrets in the configuration)."
+    )
+
+
+def check(path, refuse_secrets=False, leftover=None):
+    if os.path.isdir(path):
+        names = [n for n in os.listdir(path) if n.endswith((".yml", ".yaml")) and not n.startswith(".")]
+        unknown_files(names)
+        if "all.yml" not in names:
+            raise Problem(f"all.yml is missing from {path}.")
+        files = {name: read(os.path.join(path, name)) for name in FILES if name in names}
+    elif os.path.exists(path):
+        files = {os.path.basename(path): read(path)}
+    else:
+        raise Problem(f"{path} does not exist.")
+
+    settings = {name: load(text, name) for name, text in files.items()}
+    # The version first: a problem below may be what the new version changes.
+    problem = schema_problem(
+        next((s["local_schema"] for s in settings.values() if "local_schema" in s), None), required_schema()
+    )
+    if problem:
+        raise Problem(problem)
+    seen = {}
+    for name, found in settings.items():
+        for key in found:
+            if key in seen:
+                raise Problem(f"{key} is in both {seen[key]} and {name}: keep one.")
+            seen[key] = name
+    if refuse_secrets:
+        for name, text in files.items():
+            found = secrets(text, settings[name])
+            if found:
+                raise Problem(secrets_problem(name, found))
+    if leftover and os.path.exists(leftover) and not os.path.samefile(leftover, path):
+        extra = sorted(set(load(read(leftover), leftover)) - POINTERS)
+        if extra:
+            raise Problem(
+                f"{leftover} still has settings, and Ansible would mix them in: {', '.join(extra)}. "
+                "Move them to your configuration and leave only local_config_repo there."
+            )
+    print(f"{', '.join(files)}; local_schema {required_schema()}")
+
+
+# --- split -----------------------------------------------------------------
+
+
+def blocks(text):
+    """(setting, its lines), with the comments above a setting kept with it."""
+    found, pending = [], []
+    for line in text.splitlines():
+        top = TOP_LEVEL.match(line)
+        if line.rstrip() == "---" and not found:
+            continue
+        if top:
+            found.append((top[1], pending + [line]))
+            pending = []
+        elif not line.strip() or line.startswith("#"):
+            pending.append(line)
+        elif found:
+            found[-1][1].extend(pending + [line])
+            pending = []
+        else:
+            raise Problem(f"Can't split the file: {line.split()[0]} is not under a setting.")
+    return found, pending
+
+
+def split(source, folder):
+    text = read(source)
+    data = {k: v for k, v in load(text, source).items() if k not in POINTERS}
+    if not data:
+        raise Problem(f"{source} has no settings to split.")
+    found = secrets(text, data)
+    if found:
+        raise Problem(secrets_problem(source, found))
+
+    existing = [n for n in FILES if os.path.lexists(os.path.join(folder, n))]
+    if existing:
+        raise Problem(f"{folder} already has {', '.join(existing)}: nothing was written.")
+
+    parts = {}
+    if "local_schema" not in data:
+        data["local_schema"] = required_schema()
+        parts["all.yml"] = [
+            "# The version of these settings (preview-infra README, Versions).",
+            f"local_schema: {data['local_schema']}",
+        ]
+    found, tail = blocks(text)
+    for key, lines in found:
+        if key not in POINTERS:
+            name = next((file for prefix, file in PREFIXES if key.startswith(prefix)), "all.yml")
+            parts.setdefault(name, []).extend(lines)
+    parts.setdefault("all.yml", []).extend(tail)
+    texts = {name: "---\n" + "\n".join(lines).strip("\n") + "\n" for name, lines in parts.items()}
+
+    # The same settings, or nothing: an anchor used across files, for one,
+    # can't be split.
+    joined = {}
+    try:
+        for name, part in texts.items():
+            joined.update(load(part, name))
+    except Problem:
+        joined = None
+    if joined != data:
+        raise Problem(f"Can't split {source} without changing it: copy it to all.yml instead.")
+
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for name in FILES:
+        if name in texts:
+            write(os.path.join(folder, name), texts[name])
+            print(f"{os.path.join(folder, name)}: {', '.join(load(texts[name], name))}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("fetch", help="download the repository with gh")
+    p.add_argument("repo")
+    p.add_argument("folder")
+    p = commands.add_parser("check", help="check a file, or a folder of the repository")
+    p.add_argument("--secrets", action="store_true", help="refuse secrets written out")
+    p.add_argument("--leftover", help="the clone's group_vars/all/local.yml")
+    p.add_argument("path")
+    p = commands.add_parser("split", help="write the repository's files from a local.yml")
+    p.add_argument("source")
+    p.add_argument("folder")
+    args = parser.parse_args()
+    try:
+        if args.command == "fetch":
+            fetch(args.repo, os.path.expanduser(args.folder))
+        elif args.command == "check":
+            check(os.path.expanduser(args.path), args.secrets, args.leftover)
+        else:
+            split(os.path.expanduser(args.source), os.path.expanduser(args.folder))
+    except Problem as e:
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main()

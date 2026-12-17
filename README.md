@@ -55,29 +55,12 @@ address.
 
 ## Step 2 — Your settings and secrets
 
-Everything specific to you lives in one file that git ignores:
-
-```bash
-cp local.example.yml group_vars/all/local.yml
-```
-
-Set `domain` to a zone on your Cloudflare account and fill in the secrets
-below. Every other setting, with its default, is in
-`group_vars/all/defaults.yml`; copy the ones you want to change into
-`local.yml`.
-
-**Keep a copy of `local.yml`.** It is the only part of the setup not in git.
-With 1Password, store it as a document once, and fetch it on a new clone or
-machine:
-
-```bash
-# save (or update) the copy
-op document create group_vars/all/local.yml --vault Ansible --title "preview-infra local.yml"
-op document edit "preview-infra local.yml" group_vars/all/local.yml --vault Ansible
-
-# restore it
-op document get "preview-infra local.yml" --vault Ansible --out-file group_vars/all/local.yml
-```
+Everything specific to you lives in a private GitHub repository of yours, the
+[local configuration](#local-configuration). The playbook downloads it at the
+start of every run. [Create it](#create-the-repository) once, set `domain` in
+it to a zone on your Cloudflare account, and fill in the secrets below. Every
+other setting, with its default, is in `group_vars/all/defaults.yml`; copy the
+ones you want to change into your configuration.
 
 **Cloudflare API token.** Cloudflare dashboard → My Profile → API Tokens →
 Create Token → Custom token:
@@ -115,7 +98,7 @@ installer writes it into a `.env` with `sed`).
 
 Give the playbook both secrets in one of two ways:
 
-| | Environment variables | 1Password (`op` CLI), set in `local.yml` |
+| | Environment variables | 1Password (`op` CLI), set in your configuration |
 |---|---|---|
 | Cloudflare token | `CLOUDFLARE_API_TOKEN` | `cloudflare_api_token_ref: op://<vault>/<item>/credential` |
 | Coolify account | `COOLIFY_ROOT_USERNAME`, `COOLIFY_ROOT_EMAIL`, `COOLIFY_ROOT_PASSWORD` | `coolify_root_ref: op://<vault>/<item>`, a Login item with `username` = email, `password`, and a `Name` field with the username |
@@ -126,7 +109,7 @@ Coolify account is only read on the first run, when Coolify gets installed.
 
 **Tailscale** (with `coolify_dashboard: tailscale`, the default). The host must
 be logged in to your tailnet (`tailscale up`), and the dashboard needs a name
-on a [tailnet-only zone](#tailnet-only-zones), in `local.yml`:
+on a [tailnet-only zone](#tailnet-only-zones), in your configuration:
 
 ```yaml
 coolify_dashboard_hostname: coolify.example.dev
@@ -156,6 +139,9 @@ behind the tunnel (see [Why `http://`](#why-http-in-coolify)), so turn on
 ansible-galaxy collection install -r requirements.yml   # once
 ansible-playbook site.yml -K          # -K asks for the sudo password
 ```
+
+It first downloads your [local configuration](#local-configuration), and stops
+there if it can't or if this clone needs another version of it.
 
 It is idempotent; rerun it any time. To preview a run first, without changing
 anything, add `--check --diff`:
@@ -216,9 +202,9 @@ browser, so this is the one step the playbook can't do:
    and the secret. *Advanced → Recent Deliveries → Redeliver* on the first ping
    should then show a green check.
 
-Put the app's name in `local.yml` as `coolify_github_app`.
+Put the app's name in your configuration as `coolify_github_app`.
 
-**The projects, in `local.yml`.** Each entry of `coolify_apps` becomes a
+**The projects, in your configuration.** Each entry of `coolify_apps` becomes a
 Coolify application, created or corrected on every run:
 
 ```yaml
@@ -250,6 +236,135 @@ run, with a token deleted at the end.
 Open a PR. Coolify builds it and comments with the link. Pushing to the PR
 redeploys it, and closing the PR removes it.
 
+## Local configuration
+
+Your settings live in a **private GitHub repository** of yours, called
+`<owner>/<config-repo>` here: this repository is public, so its real name goes
+nowhere in it. Every run of the playbook starts by downloading it with `gh`, as
+the account `gh` is logged in with on the machine that runs the playbook, to
+`~/.cache/preview-infra/config` (outside the clone). If that fails, or the
+configuration is not the [version](#versions) this clone needs, the run stops
+before it changes anything, also with `--check` and `--limit`.
+
+One file per group of `inventory/hosts.yml`, at the top of the repository:
+
+| File | Settings |
+|---|---|
+| `all.yml` (required) | `local_schema`, `domain`, the preview zones, anything shared |
+| `preview.yml` | the preview host: `coolify_*`, `github_runner*` |
+| `ci.yml` | ci-1: `ci_host_*`, `ci_previews_*` |
+| `web.yml` | web-1: `web_host_*`, `rahvo_backup_*` |
+| `ci_2.yml` | ci-2: `ci_2_*` |
+
+The files only keep the settings tidy: every file is read for every host, so a
+setting is in one file only (the run stops if it is in two). They win over
+`group_vars/all/defaults.yml`, and `-e` wins over them.
+
+**Who can push to that repository can run commands on this machine**, as with
+this one: Ansible evaluates the templates in it. Keep it yours alone.
+
+### Create the repository
+
+Once, from the clone, with `gh auth login` done:
+
+1. **Move the old file out of the clone**, if you have one (a new setup starts
+   from `local.example.yml` instead):
+
+   ```bash
+   mv group_vars/all/local.yml ~/local.yml.old
+   ```
+
+2. **Write the first files from it.** This splits it by group, keeps your
+   comments and adds `local_schema`. It stops, naming the setting, if a secret
+   is written out: move that one to 1Password
+   ([below](#secrets-in-the-configuration)) and run it again.
+
+   ```bash
+   python3 roles/local_config/files/local-config split ~/local.yml.old ~/preview-config
+   ```
+
+3. **Read the files**, then push them to a new private repository:
+
+   ```bash
+   git -C ~/preview-config init -b main
+   git -C ~/preview-config add .
+   git -C ~/preview-config commit -m "First configuration"
+   gh repo create <owner>/<config-repo> --private --source ~/preview-config --push
+   ```
+
+4. **Tell the clone its name.** This is the only thing left in `local.yml`,
+   which git ignores (or set `PREVIEW_INFRA_CONFIG_REPO` in the environment):
+
+   ```bash
+   echo 'local_config_repo: <owner>/<config-repo>' > group_vars/all/local.yml
+   ```
+
+5. **Check it**, with no host involved:
+
+   ```bash
+   ansible-playbook local_config.yml
+   ```
+
+   It ends with `<owner>/<config-repo> at <commit> (all.yml, ...; local_schema 1)`.
+   Once `ansible-playbook site.yml -K --check --diff` shows no change you
+   didn't expect, delete `~/local.yml.old` and any copy of it in 1Password.
+
+### Secrets in the configuration
+
+None, not even in a private repository: only where to find them. Either the
+environment (the variables in [Step 2](#step-2--your-settings-and-secrets)) or
+1Password, with a reference or a lookup:
+
+```yaml
+cloudflare_api_token_ref: op://<vault>/<item>/credential
+ci_host_ntfy_topic: "{{ lookup('community.general.onepassword', '<item>', field='credential', vault='<vault>') }}"
+```
+
+The run stops if a setting named like a secret (`*_token`, `*_password`,
+`*_secret`, an ntfy topic...) has its value written out, or if a value looks
+like a known token or private key. That catches slips, not everything.
+
+### A pull request that needs a setting
+
+A pull request here never ends with "put this in your configuration". When it
+needs a setting to do its work, its author opens **two pull requests**:
+
+1. **Here:** the change, with `local_schema_required` in
+   `group_vars/all/defaults.yml` one higher than on `main`, the same number in
+   `local.example.yml`, and a row in [Versions](#versions). It shows the
+   setting with example values only.
+2. **In the configuration repository:** the setting, ready, in its group's
+   file, and `local_schema` with the same number. Its description links the
+   pull request here. This one only says that there is a configuration pull
+   request: the repository's name and your values stay out of it.
+
+You merge both, in any order, `git pull` and run the playbook. With only one of
+them merged, the run stops and says which one is missing. If two such pull
+requests are open, the second to merge has to raise the number again, on both
+sides.
+
+To try a configuration before merging it, clone its branch and run with
+`-e local_config=<folder> --check --diff`. A setting with a default that
+already works needs none of this.
+
+### Versions
+
+| `local_schema` | What the configuration needs |
+|---|---|
+| 1 | The first version: the settings of the old `local.yml`, as they were. |
+
+### Without GitHub
+
+`-e local_config=<path>` uses a file, or a folder with the files above, and
+downloads nothing: for a test, or with no network. The last download works too:
+
+```bash
+ansible-playbook site.yml -K -e local_config=~/.cache/preview-infra/config
+```
+
+It needs the same `local_schema`. Secrets written out are accepted there: the
+file is yours and not in git.
+
 ## More zones and apps
 
 Previews can live in other zones too, for example one domain per project.
@@ -278,7 +393,8 @@ because it is more specific.
    [Step 2](#step-2--your-settings-and-secrets).
 
 **Per zone:** add the domain to Cloudflare (same account as `domain`), turn on
-SSL/TLS → Edge Certificates → *Always Use HTTPS*, and list it in `local.yml`:
+SSL/TLS → Edge Certificates → *Always Use HTTPS*, and list it in your
+configuration:
 
 ```yaml
 preview_access_emails: [you@example.com]
@@ -366,7 +482,7 @@ plus the names of the environment variables a run would create, update or
 delete (never their values). A PATCH that changes the domains, the port, the
 build or the image's tag redeploys the app (`"instant_deploy": true`); the
 others take effect on its next deployment. When every line is what you want,
-run the playbook. `preview_apps` in `local.yml` stops both: each of its
+run the playbook. `preview_apps` in your configuration stops both: each of its
 entries becomes one of `coolify_apps` (`repository` is `repo`, and it needs
 the `project` its application is in).
 
@@ -484,7 +600,7 @@ An app can run the image its release workflow publishes instead of building
 release, and a rollback is a version change. Its PR previews keep building
 the branch, from a second entry.
 
-In `group_vars/all/local.yml`:
+In your [local configuration](#local-configuration):
 
 ```yaml
 coolify_apps:
@@ -607,9 +723,9 @@ keep them in check.
 number of builds Coolify runs at once on this host, previews and production
 together. The others wait in its queue. It is Coolify's *Servers → your server
 → Advanced → Concurrent Builds*, and each run of the playbook sets it back to
-this value, so change it in `local.yml`, not in the dashboard. Deployments wait
-longer when several are queued, and past *Deployment Queue Limit* (25 by
-default) Coolify refuses new ones.
+this value, so change it in your configuration, not in the dashboard.
+Deployments wait longer when several are queued, and past *Deployment Queue
+Limit* (25 by default) Coolify refuses new ones.
 
 **Previews on demand.** With `previews: false` on an entry of `coolify_apps`,
 pushes and new PRs no longer build a preview. Production keeps following
@@ -623,8 +739,8 @@ coolify_apps:
 ```
 
 The same switch in the dashboard, for an app you don't list or to try it first:
-the application → *Advanced* → turn off *Preview Deployments*. If `local.yml`
-sets `previews`, the next run puts that value back.
+the application → *Advanced* → turn off *Preview Deployments*. If your
+configuration sets `previews`, the next run puts that value back.
 
 To get a preview of a PR:
 
@@ -868,7 +984,7 @@ using GitHub's minutes. The `github_runner` role is off by default
    1Password and set `github_runner_token_ref: op://<vault>/<item>/credential`.
    Fine-grained tokens expire: when it does, the runners stop with
    `Refused: ... HTTP 401` in the journal; create a new one and rerun.
-2. **Settings** in `group_vars/all/local.yml`:
+2. **Settings** in your [local configuration](#local-configuration):
 
    ```yaml
    github_runner_enabled: true
@@ -940,7 +1056,7 @@ For a repository whose CI runs elsewhere (`ci-1`, GitHub's runners) except for
 the few jobs that need x86: desktop builds (Tauri, for Linux and Windows) and
 Android ones. The laptop gets one runner for that repository, which takes
 only the jobs that ask for `ci-x86`, one at a time. In
-`group_vars/all/local.yml`:
+your [local configuration](#local-configuration):
 
 ```yaml
 github_runner_enabled: true
@@ -1088,16 +1204,15 @@ endpoints, is kept in `/etc/ufw/after.rules`. The original file stays at
    `sudo passwd ubuntu`, and keep it in 1Password. SSH never accepts it; it
    is what lets you in through Oracle's console when the tailnet is down
    ([below](#when-the-tailnet-is-down)).
-3. In `group_vars/all/local.yml` (this repository is public, so neither goes
-   in git):
+3. In your [local configuration](#local-configuration):
 
    ```yaml
    ci_host_address: ci-1            # its MagicDNS name or Tailscale address
-   ci_host_ntfy_topic: <long random name>
+   ci_host_ntfy_topic: "{{ lookup('community.general.onepassword', 'ntfy topic', field='credential', vault='Ansible') }}"
    ```
 
-   Subscribe to the same topic in the ntfy app. Whoever knows the topic can
-   read and post to it.
+   The topic is a long random name, kept in 1Password: whoever knows it can
+   read and post to it. Subscribe to the same topic in the ntfy app.
 4. Run the play alone (no `-K`: `ubuntu` has passwordless sudo on Oracle's
    images):
 
@@ -1173,7 +1288,7 @@ cover it.
 1. **Token.** The same `GITHUB_RUNNER_TOKEN` or `github_runner_token_ref` as
    the preview host. The repository must be among the token's *selected
    repositories*.
-2. **Settings** in `group_vars/all/local.yml`:
+2. **Settings** in your [local configuration](#local-configuration):
 
    ```yaml
    ci_host_runner_enabled: true
@@ -1483,7 +1598,7 @@ get two thirds. Each preview has its own `ci_previews_cpus`.
 
 ### Turn it on
 
-In Coolify, in Cloudflare and in `local.yml`, in this order. The API token
+In Coolify, in Cloudflare and in your configuration, in this order. The API token
 needs nothing new: it already edits DNS on both zones and the tunnels of the
 account. Each run is the whole playbook, `ansible-playbook site.yml -K`
 (the preview host's play first, then `ci-1`'s); `--limit ci` alone refuses
@@ -1492,7 +1607,7 @@ to move a wildcard before the preview host has the records of its own names.
 1. **A key for `ci-1` in Coolify:** *Keys & Tokens → Private Keys → + Add →
    Generate new ED25519 SSH Key*, name `ci-1`, *Continue*. Copy its public
    key.
-2. **Settings** in `group_vars/all/local.yml`:
+2. **Settings** in your [local configuration](#local-configuration):
 
    ```yaml
    ci_previews_enabled: true
@@ -1529,7 +1644,7 @@ to move a wildcard before the preview host has the records of its own names.
    `previews-<network>`, the repository and `main`. Name it as its
    `coolify_apps` entry (`myapp-previews`); the playbook sets the rest. Don't
    press *Deploy*.
-8. **`coolify_apps`** in `local.yml` as [above](#previews-on-ci-1):
+8. **`coolify_apps`** in your configuration as [above](#previews-on-ci-1):
    `previews: false` on the app that stays, the entry with `server` for the
    one on `ci-1`, and its `preview_env` moved there. Check it with
    `ansible-playbook apps_plan.yml` ([Plan the
@@ -1565,7 +1680,7 @@ from `ci-1` (`docker ps -a --filter label=coolify.pullRequestId=<n>` and
 
 ### Rollback
 
-1. Set `ci_previews_enabled: false` in `local.yml` (keep the rest), turn
+1. Set `ci_previews_enabled: false` in your configuration (keep the rest), turn
    *Preview Deployments* back on for the apps on the preview host (or
    `previews: true` on their entries), and run the playbook. The preview
    host takes the wildcards back (route and DNS), and `ci-1` stops its
@@ -1627,8 +1742,8 @@ not part of this play.
 
 ### Set it up
 
-In the tailnet, in Coolify and in `local.yml`, in this order. The API token
-needs `rahvo.app`'s zone among the zones it edits (DNS), plus the tunnels and
+In the tailnet, in Coolify and in your configuration, in this order. The API
+token needs `rahvo.app`'s zone among the zones it edits (DNS), plus the tunnels and
 Access of the account, as for the preview host. Each run is the whole
 playbook, `ansible-playbook site.yml -K`: the preview host's play sets
 `web-1` in Coolify, and `web-1`'s play sets the host.
@@ -1639,7 +1754,7 @@ playbook, `ansible-playbook site.yml -K`: the preview host's play sets
 2. **A key for `web-1` in Coolify:** *Keys & Tokens → Private Keys → + Add →
    Generate new ED25519 SSH Key*, name `web-1`, *Continue*. Copy its public
    key. Not `ci-1`'s: each server has its own.
-3. **Settings** in `group_vars/all/local.yml`:
+3. **Settings** in your [local configuration](#local-configuration):
 
    ```yaml
    web_host_address: <host>                  # web-1's Tailscale address or MagicDNS name
@@ -1671,7 +1786,7 @@ playbook, `ansible-playbook site.yml -K`: the preview host's play sets
 9. **The image app `rahvo`:** *Projects → Rahvo → + Add → Resource → Docker
    Image*, `ghcr.io/<owner>/rahvo` (public: no registry login), server
    `web-1`, destination `rahvo`, name `rahvo`. Don't press *Deploy*.
-10. **`coolify_apps`** in `local.yml`:
+10. **`coolify_apps`** in your configuration:
 
     ```yaml
     - repo: <owner>/rahvo
@@ -1811,8 +1926,7 @@ fails otherwise. `ci-1`'s preview isolation is unchanged.
    your key. Docker runs, `docker compose version` and `bash --version` work.
 2. Find the battery's name: `ls /sys/class/power_supply` (`battery`, `BAT0`,
    …). None: set `ci_2_battery: ""`.
-3. In `group_vars/all/local.yml` (this repository is public, so none of it
-   goes in git):
+3. In your [local configuration](#local-configuration):
 
    ```yaml
    ci_2_address: <MagicDNS name or Tailscale address>
@@ -1948,7 +2062,7 @@ from an encrypted file yourself every now and then
    backup.
 2. In Coolify, open the Database `rahvo-db`: its UUID is in the URL and in
    `docker ps` on `web-1` (the container's name).
-3. In `group_vars/all/local.yml`:
+3. In your [local configuration](#local-configuration):
 
    ```yaml
    rahvo_backup_enabled: true
@@ -2069,7 +2183,8 @@ the repository in the token. To retire a runner:
 1. Check that no workflow asks for it: the repository's `.github/workflows/`
    has no `runs-on` with its labels (`preview-host` for the preview host).
 2. Take the repository out of `github_runner_repos` (or `ci_host_runner_repos`),
-   or its entry out of `github_runners` (`ci_host_runners`), in `local.yml`, and run the playbook. It stops `github-runner@<owner>-<repo>-<n>`,
+   or its entry out of `github_runners` (`ci_host_runners`), in your
+   configuration, and run the playbook. It stops `github-runner@<owner>-<repo>-<n>`,
    and the runner deletes its registration on GitHub as it stops.
 3. Check on GitHub: the repository's *Settings → Actions → Runners* lists no
    `preview-host-<owner>-<repo>-…`. From a shell:
@@ -2143,7 +2258,10 @@ site.yml                         playbook: coolify, tailscale_dashboard, cloudfl
 inventory/hosts.yml              which machine is the preview host, the remote host (ci), the web host (web) and the
                                  second CI host (ci_2)
 group_vars/all/defaults.yml      every setting and its default
-group_vars/all/local.yml         your settings (not in git; template: local.example.yml)
+group_vars/all/local.yml         one line, local_config_repo: your private configuration repository (not in git)
+local_config.yml                 first play of site.yml and apps_plan.yml: downloads and checks the local configuration
+local.example.yml                template of the local configuration
+roles/local_config/              what that play does, with gh (files/local-config: fetch, check, split)
 roles/coolify/                   runs Coolify's installer once, binds its ports to loopback, limits concurrent builds,
                                  Traefik's certificates through DNS-01 (tasks/proxy_dns01.yml)
 roles/tailscale_dashboard/       dashboard on the tailnet: Tailscale Serve forwards TCP 443 to Traefik
@@ -2168,6 +2286,7 @@ roles/coolify_server/            a remote server of Coolify: its root login from
 roles/web_host/                  the web host's own tunnel, Cloudflare Access and DNS for web_host_hostnames, cloudflared
 roles/rahvo_backup/              Rahvo's Postgres on web-1: nightly dump encrypted with age, local retention, pluggable
                                  off-site copy, weekly restore test, ntfy on failure (files/rahvo-backup)
+tests/local_config.py            the local configuration's download (a stand-in for gh), checks and split, and how site.yml reads it
 tests/tunnel_routes.yml          offline check of the tunnel routes and DNS names
 tests/coolify_env.py             the coolify_apps role against a fake Coolify API
 tests/coolify_build_limit.yml    offline check of the build limit task

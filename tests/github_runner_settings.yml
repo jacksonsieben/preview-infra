@@ -215,7 +215,7 @@
         fail_msg: "github_runner vars of the ci play: {{ mapped }}"
       vars:
         plays: "{{ lookup('ansible.builtin.file', '../site.yml') | from_yaml }}"
-        ci_play: "{{ plays | selectattr('hosts', 'eq', 'ci') | first }}"
+        ci_play: "{{ plays | selectattr('hosts', 'defined') | selectattr('hosts', 'eq', 'ci') | first }}"
         mapped: >-
           {{ (ci_play.roles | select('mapping') | selectattr('role', 'eq', 'github_runner')
               | first).vars }}
@@ -268,8 +268,8 @@
         fail_msg: "{{ ci_2_play | to_json }}"
       vars:
         plays: "{{ lookup('ansible.builtin.file', '../site.yml') | from_yaml }}"
-        ci_play: "{{ plays | selectattr('hosts', 'eq', 'ci') | first }}"
-        ci_2_play: "{{ plays | selectattr('hosts', 'eq', 'ci_2') | first }}"
+        ci_play: "{{ plays | selectattr('hosts', 'defined') | selectattr('hosts', 'eq', 'ci') | first }}"
+        ci_2_play: "{{ plays | selectattr('hosts', 'defined') | selectattr('hosts', 'eq', 'ci_2') | first }}"
         ci_2_roles: "{{ ci_2_play.roles | map(attribute='role') | list }}"
         runner: "{{ (ci_2_play.roles | selectattr('role', 'eq', 'github_runner') | first).vars }}"
         ci_host: "{{ (ci_2_play.roles | selectattr('role', 'eq', 'ci_host') | first).vars }}"

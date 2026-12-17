@@ -1,10 +1,15 @@
 ---
-# Your own settings. Copy this file to group_vars/all/local.yml and edit it:
+# The template of your local configuration: your own settings, in a private
+# repository (README, Local configuration). This writes its first files:
 #
-#   cp local.example.yml group_vars/all/local.yml
+#   python3 roles/local_config/files/local-config split local.example.yml <folder>
 #
-# local.yml is in .gitignore. Every setting you can change is listed, with its
-# default, in group_vars/all/defaults.yml.
+# Every setting you can change is listed, with its default, in
+# group_vars/all/defaults.yml.
+
+# The version of these settings: the local_schema_required of the clone that
+# reads them (README, Versions).
+local_schema: 1
 
 # A zone on your Cloudflare account. Previews land on pr-<n>-preview.<domain>.
 domain: example.com
@@ -115,9 +120,10 @@ coolify_apps:
 
 # The remote host (README, Remote host (ci-1)): its Tailscale address or
 # MagicDNS name, and the ntfy topic that hears when it is about to look idle
-# to Oracle. Use a long random topic: whoever knows it can read it.
+# to Oracle. Use a long random topic, kept in 1Password: whoever knows it can
+# read it.
 # ci_host_address: 100.101.102.103
-# ci_host_ntfy_topic: ""
+# ci_host_ntfy_topic: "{{ lookup('community.general.onepassword', 'ntfy topic', field='credential', vault='Ansible') }}"
 
 # GitHub Actions runners on ci-1 (README, Runner on ci-1), ARM64, with the
 # same token as above. Workflows use `runs-on: [self-hosted, ARM64, ci-1]`.

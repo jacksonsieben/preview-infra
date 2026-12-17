@@ -4,6 +4,10 @@ Closes #
 
 <!-- One or two sentences. Which role or file, and why. -->
 
+## Local configuration
+
+<!-- "No change", or: "local_schema N: merge the configuration pull request too." The operator never writes a setting by hand: when this PR needs one, open a pull request with it, ready, in the private configuration repository, and link this PR from there (README, A pull request that needs a setting). Never put that repository's name or the operator's values here. -->
+
 ## How to test
 
 The operator should be able to follow this from a phone without reading the code.

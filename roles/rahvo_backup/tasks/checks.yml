@@ -15,5 +15,5 @@
     fail_msg: >-
       Set rahvo_backup_container (the UUID of rahvo-db in Coolify) and
       rahvo_backup_age_recipients (age1... public keys, never a private key)
-      in group_vars/all/local.yml (README, Rahvo backup on web-1).
+      in your local configuration (README, Rahvo backup on web-1).
     quiet: true
