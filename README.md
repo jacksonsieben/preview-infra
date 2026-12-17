@@ -581,7 +581,7 @@ a task is reported, not that it changes nothing.
 `ansible-playbook tests/coolify_build_limit.yml` checks the build limit task
 against a stand-in for `docker`.
 `ansible-playbook tests/github_runner_settings.yml` checks the runner instance
-names, labels, slices and defaults, with and without `github_runners`, and `python3 tests/github_runner_job.py` runs
+names, labels, slices, images and defaults, with and without `github_runners`, and `python3 tests/github_runner_job.py` runs
 `github-runner-job` against a fake GitHub API.
 `ansible-playbook tests/ci_host_settings.yml` checks the remote hosts' files,
 `ci-2`'s Alpine branch included, and `python3 tests/battery_guard.py` when
@@ -841,7 +841,9 @@ using GitHub's minutes. The `github_runner` role is off by default
   does not have the toolchains that come preinstalled on `ubuntu-latest`: set
   them up with the `setup-*` actions (`actions/setup-node`,
   `dtolnay/rust-toolchain`, ...), and install browsers with
-  `npx playwright install --with-deps`.
+  `npx playwright install --with-deps`. A runner can also use an image with
+  toolchains, built on the host:
+  [An x86 runner with toolchains](#an-x86-runner-with-toolchains).
 - A daily timer (`github-runner-update.timer`) pulls the runner image again,
   so new jobs get GitHub's current runner. GitHub stops sending jobs to
   runners that fall too far behind. The timer also removes the image versions
@@ -931,6 +933,70 @@ playbook stops if Docker uses another one.
 A single job's disk use has no hard limit. Its files are in
 `/var/lib/github-runner/<instance>/work` and in Docker volumes, and are removed
 when the job ends.
+
+### An x86 runner with toolchains
+
+For a repository whose CI runs elsewhere (`ci-1`, GitHub's runners) except for
+the few jobs that need x86: desktop builds (Tauri, for Linux and Windows) and
+Android ones. The laptop gets one runner for that repository, which takes
+only the jobs that ask for `ci-x86`, one at a time. In
+`group_vars/all/local.yml`:
+
+```yaml
+github_runner_enabled: true
+github_runner_repos: []              # replaced by the list below
+github_runner_cpu_quota: 400%        # shared by all runners: at least the entry's
+github_runner_memory_max: 8G
+github_runners:
+  - repo: your-user/private-repo
+    name: x86
+    labels: [self-hosted, X64, ci-x86]
+    shared_labels: false             # these labels only, no preview-host
+    image: ci-x86
+    cpu_quota: 400%                  # four threads
+    memory_max: 8G
+```
+
+Run the playbook with `--limit preview`, then use it in the workflow:
+
+```yaml
+runs-on: [self-hosted, X64, ci-x86]
+```
+
+- **One runner, its own labels.** Without `shared_labels: false` the runner
+  also carries `github_runner_labels`, and a job that still asks for
+  `preview-host` would land on it. Repositories that stay on
+  `github_runner_repos` have to move to the list too: it replaces that setting
+  ([Several runners per repository](#several-runners-per-repository)).
+- **The image** is `roles/github_runner/files/images/ci-x86/Dockerfile`, on
+  top of GitHub's runner image: Rust stable (with the
+  `x86_64-pc-windows-msvc` and `aarch64-linux-android` targets), Node 24,
+  Tauri's Linux packages (webkit2gtk and the rest), NSIS, LLVM and cargo-xwin
+  for the Windows installer, JDK 21, the Android SDK and NDK, and `gh`.
+  Nothing is installed on the host. **Building it accepts the
+  [Android SDK licenses](https://developer.android.com/studio/terms)**, so
+  read them before you set `image: ci-x86`.
+- **Builds of the image.** The first run of the playbook builds it, which
+  downloads several GB. The daily `github-runner-update.timer` builds it again
+  when GitHub's runner image has changed, and the playbook when the Dockerfile
+  has. The image is built by the host's Docker, outside the runners' limits.
+  After taking the runner out, remove it with
+  `docker image rm localhost/preview-infra/runner-ci-x86:latest`.
+- **Limits.** The job runs in a systemd slice with the entry's `cpu_quota` and
+  `memory_max`, so a build cannot freeze the laptop. The shared limits still
+  apply, and their defaults (`200%`, `4G`) are lower than the values above:
+  raise both. The container sees the CPU quota too, so cargo starts four
+  compilers, not one per thread of the laptop. If a build is killed for
+  memory, lower `cpu_quota` (fewer compilers at once) or raise both memory
+  limits.
+- **The laptop is not always on.** With it off, asleep or offline, the jobs
+  wait in GitHub's queue and start when it is back: the runner is a systemd
+  unit and registers again by itself. GitHub cancels a job that has waited
+  24 hours; run it again with *Re-run jobs*. Turning the laptop off in the
+  middle of a job loses that job, so run it again too. Don't make a `ci-x86`
+  job a required check if a PR cannot wait for the laptop.
+- **Caches.** Every job starts from the image. Keep cargo's, Gradle's and
+  cargo-xwin's downloads with `actions/cache`.
 
 ### Runner security
 
@@ -1130,7 +1196,9 @@ cover it.
    A job that asks for `preview-host` still goes to the laptop, so the same
    repository can move one job at a time. Once all of them are on `ci-1`,
    retire the laptop's runners of that repository
-   ([Retiring a runner](#retiring-a-runner)).
+   ([Retiring a runner](#retiring-a-runner)). What only x86 can build may stay
+   there, on a runner that takes nothing else
+   ([An x86 runner with toolchains](#an-x86-runner-with-toolchains)).
 
 | Setting | Default | |
 |---|---|---|
@@ -1163,7 +1231,9 @@ ci_host_runners:
 ```
 
 - **Each entry** has `repo` and `name` (lowercase letters, digits, `_`), and
-  may have `labels`, `instances` (default 1), `cpu_quota` and `memory_max`.
+  may have `labels`, `instances` (default 1), `cpu_quota`, `memory_max`, and
+  `image` and `shared_labels`
+  ([An x86 runner with toolchains](#an-x86-runner-with-toolchains)).
   The list replaces `ci_host_runner_repos` and `ci_host_runner_instances`:
   the playbook stops if both are set. Repository runners only (scope `repo`).
 - **Units.** `github-runner@<owner>-<repo>-<name>-<n>.service`, with its work
@@ -1991,12 +2061,15 @@ the bucket does the deletes, which keeps `web-1`'s key write-only.
 ## Retiring a runner
 
 A runner whose repository no longer sends it jobs still waits for one, with
-its own registration on GitHub. To retire it:
+its own registration on GitHub. A repository whose CI left the laptop can keep
+one runner there for its x86 builds: in step 2, replace its entry with the one
+in [An x86 runner with toolchains](#an-x86-runner-with-toolchains), and keep
+the repository in the token. To retire a runner:
 
 1. Check that no workflow asks for it: the repository's `.github/workflows/`
    has no `runs-on` with its labels (`preview-host` for the preview host).
-2. Take the repository out of `github_runner_repos` (or `ci_host_runner_repos`)
-   in `local.yml`, and run the playbook. It stops `github-runner@<owner>-<repo>-<n>`,
+2. Take the repository out of `github_runner_repos` (or `ci_host_runner_repos`),
+   or its entry out of `github_runners` (`ci_host_runners`), in `local.yml`, and run the playbook. It stops `github-runner@<owner>-<repo>-<n>`,
    and the runner deletes its registration on GitHub as it stops.
 3. Check on GitHub: the repository's *Settings → Actions → Runners* lists no
    `preview-host-<owner>-<repo>-…`. From a shell:
@@ -2082,7 +2155,8 @@ roles/preview_cleanup/           daily removal of unused Coolify images, Coolify
                                  preview-bots (Dependabot's previews stopped unless labelled)
 roles/coolify_apps/              the applications in coolify_apps, through Coolify's API,
                                  and the environment variables of every app (tasks/env.yml)
-roles/github_runner/             optional GitHub Actions runners for private repositories, one container per job
+roles/github_runner/             optional GitHub Actions runners for private repositories, one container per job;
+                                 files/images/ci-x86 is the image with toolchains for x86 desktop and Android builds
 roles/ci_host/                   remote host base: ufw (tailnet only, DOCKER-USER), sshd, security updates, swap,
                                  memory-floor (never idle for Oracle), the previews' network isolation (nftables), Docker;
                                  on Alpine (ci-2): its own nftables table, the job isolation and its probe, kernel pin,
