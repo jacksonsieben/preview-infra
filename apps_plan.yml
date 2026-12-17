@@ -11,10 +11,21 @@
 # Nothing is created, changed, deployed or logged in to. The API session is
 # opened and closed as in a run: a short-lived token, deleted at the end, and
 # the API put back the way it was.
+- name: Local configuration
+  import_playbook: local_config.yml
+
 - name: Plan of the Coolify applications
   hosts: preview
   become: true
   gather_facts: false
+  # The local configuration (README, Local configuration): a file, or a folder
+  # with one file per group, every one of them read for every host.
+  vars_files:
+    - ["{{ local_config_path | default('/dev/null') }}/all.yml", "{{ local_config_path | default('/dev/null') }}"]
+    - ["{{ local_config_path | default('/dev/null') }}/preview.yml", /dev/null]
+    - ["{{ local_config_path | default('/dev/null') }}/ci.yml", /dev/null]
+    - ["{{ local_config_path | default('/dev/null') }}/web.yml", /dev/null]
+    - ["{{ local_config_path | default('/dev/null') }}/ci_2.yml", /dev/null]
   vars:
     coolify_apps_plan: true
   pre_tasks:

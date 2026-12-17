@@ -1,0 +1,63 @@
+---
+# Finds the local configuration and checks it, before any other play: all of
+# it on the machine that runs the playbook (local_config.yml delegates to
+# localhost), and nothing on the hosts. The plays then read it from
+# local_config_path, in their vars_files.
+- name: Stop without a local configuration
+  ansible.builtin.fail:
+    msg: >-
+      No local configuration. Put `local_config_repo: <owner>/<repo>`, your
+      private configuration repository, in group_vars/all/local.yml, or run
+      with -e local_config=<path> to use a file (README, Local configuration).
+  when: not local_config and not local_config_repo
+
+# read-only: downloads to a folder of its own on this machine (local_config_dir)
+# and changes no host; a check needs the same settings as a real run.
+- name: Download the configuration repository
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ role_path }}/files/local-config"
+      - fetch
+      - "{{ local_config_repo }}"
+      - "{{ local_config_dir }}"
+  register: local_config_fetch
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: not local_config
+
+- name: Stop when the configuration can't be downloaded
+  ansible.builtin.fail:
+    msg: >-
+      Can't download the local configuration.
+      {{ local_config_fetch.stderr | default(local_config_fetch.msg, true) }}
+      To run without GitHub, use a file: -e local_config=<path> (README, Local
+      configuration). Nothing was changed.
+  when: not local_config and local_config_fetch.rc | default(1) != 0
+
+# A file given with local_config may have secrets in it: it isn't in git.
+# read-only: reads the configuration files on this machine.
+- name: Check the configuration
+  ansible.builtin.command:
+    argv: >-
+      {{ [ansible_playbook_python, role_path ~ '/files/local-config', 'check',
+          '--leftover', playbook_dir ~ '/group_vars/all/local.yml']
+         + ([] if local_config else ['--secrets']) + [local_config_path] }}
+  register: local_config_check
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Stop when this clone can't use the configuration
+  ansible.builtin.fail:
+    msg: >-
+      The local configuration ({{ local_config_path if local_config else local_config_repo }})
+      can't be used.
+      {{ local_config_check.stderr | default(local_config_check.msg, true) }}
+      Nothing was changed (README, Local configuration).
+  when: local_config_check.rc | default(1) != 0
+
+- name: The local configuration of this run
+  ansible.builtin.debug:
+    msg: "{{ local_config_path if local_config else local_config_fetch.stdout }} ({{ local_config_check.stdout }})"

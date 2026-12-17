@@ -1,0 +1,19 @@
+---
+# The local configuration, before any other play (site.yml and apps_plan.yml
+# import this): downloads the operator's private repository with gh, or takes
+# the file in -e local_config=<path>, and stops if this clone can't use it
+# (README, Local configuration).
+#
+# Every play after it reads the files through its vars_files. Not include_vars:
+# that would win over the variables site.yml gives each role.
+#
+# `all` and not `localhost`, so that --limit doesn't skip it: it runs once, on
+# this machine, and connects to no host.
+- name: Local configuration
+  hosts: all
+  become: false
+  gather_facts: false
+  roles:
+    - role: local_config
+      delegate_to: localhost
+      run_once: true

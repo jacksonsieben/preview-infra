@@ -30,9 +30,13 @@ jobs:
           pip install ansible
           ansible-galaxy collection list community.general
       - name: Syntax check
-        run: ansible-playbook site.yml --syntax-check
+        run: |
+          ansible-playbook site.yml --syntax-check
+          ansible-playbook apps_plan.yml --syntax-check
       - name: Reads run in check mode
         run: python3 tests/check_mode.py
+      - name: Local configuration
+        run: python3 tests/local_config.py
       - name: Tunnel routes
         run: ansible-playbook tests/tunnel_routes.yml
       - name: Checks of coolify_apps
