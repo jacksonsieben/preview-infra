@@ -124,7 +124,10 @@ class Stand:
                             "name": "Probe",
                             "ansible.builtin.debug": {
                                 "msg": "PROBE {{ inventory_hostname }} {{ domain }} {{ ci_host_address }} "
-                                "{{ web_host_address or '-' }} {{ github_runner_enabled }} {{ coolify_dashboard }}"
+                                "{{ web_host_address or '-' }} {{ github_runner_enabled }} {{ coolify_dashboard }} "
+                                # This machine's Python must not stay on the host
+                                # that ran the local configuration (#77).
+                                "{{ discovered_interpreter_python | default('-') }}"
                             },
                             "vars": {"github_runner_enabled": "from-site"},
                         }
@@ -301,7 +304,7 @@ def test_split(stand, required):
 
 def test_playbook(stand, required):
     expected = {
-        host: [host, "example.org", "ci-1.example.org", "web-1", "from-site", "public"]
+        host: [host, "example.org", "ci-1.example.org", "web-1", "from-site", "public", "-"]
         for host in ("preview-host", "ci-1", "web-1", "ci-2")
     }
     good = {
