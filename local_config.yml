@@ -13,6 +13,11 @@
   hosts: all
   become: false
   gather_facts: false
+  # This machine's Python, given and not discovered. A discovered one is kept
+  # as a fact of the host that delegated (the first one of the inventory), and
+  # the plays after this one would use it there (#77).
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
   roles:
     - role: local_config
       delegate_to: localhost
