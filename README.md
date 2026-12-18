@@ -2046,7 +2046,10 @@ from the preview host, and a backup must not depend on that host being on.
 - **Alerts**: when the dump, the off-site copy or the restore test fails
   (including a timeout or a kill), systemd starts `rahvo-backup-alert@`,
   which posts the unit and its last log lines to ntfy
-  (`rahvo_backup_ntfy_topic`, by default `ci_host_ntfy_topic`).
+  (`rahvo_backup_ntfy_topic`, by default `ci_host_ntfy_topic`). If ntfy
+  can't be reached, it tries again up to 5 times in all, waiting 30 s, then
+  60, 120 and 240 s; if every try fails, `rahvo-backup-alert@` itself fails
+  and the warning stays in its journal.
 
 The private key is never on `web-1`: the host can't read its own backups. So
 the weekly test restores a fresh dump rather than the encrypted file. Restore
