@@ -1,4 +1,7 @@
 ---
 # ansible-galaxy collection install -r requirements.yml
+# Pinned: a new release of the collection must not change the playbook by
+# itself. To upgrade, raise the version here in a pull request.
 collections:
   - name: community.general
+    version: "13.5.0"
