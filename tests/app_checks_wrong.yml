@@ -12,6 +12,9 @@
         web_host_address: "{{ case.web_host_address | default(web_host_test_address) }}"
         web_host_coolify_server: "{{ case.web_host_coolify_server | default('web-1') }}"
         web_host_zone: rahvo.app
+        web_host_hostnames: "{{ case.web_host_hostnames | default(['rahvo.app']) }}"
+        # operator.yml's, unless the case shares rahvo.app with the previews.
+        preview_zones: "{{ case.preview_zones | default([{'zone': 'example.dev'}]) }}"
 
     - name: "Remember that {{ case.why }} passed"
       ansible.builtin.set_fact:

@@ -28,9 +28,22 @@ web_host_access_zone:
   destinations: "{{ web_host_host_names }}"
   access_emails: "{{ web_host_access_emails }}"
 
-# The zones the preview host and ci-1 already publish: web-1's must be none
-# of them.
+# The zones the preview host and ci-1 already publish through a tunnel or
+# Access: web-1's must be none of them. A tailnet-only zone (preview_zones,
+# `tailnet: true`) can be web-1's too: there the previews have only an
+# unproxied `*.<zone>` A record, and web-1's hosts, exact records of their
+# own, win over it (README, Web host (web-1)).
 web_host_taken_zones: >-
   {{ ([domain] + preview_zones | map(attribute='zone') | list
       + (ci_previews_zones if ci_previews_enabled | bool else []))
-     | map('lower') | unique | list }}
+     | map('lower') | unique | reject('in', preview_tailnet_zones) | list }}
+
+# The names the preview host or ci-1 serve on a tailnet-only zone shared with
+# web-1, which web_host_hostnames must leave alone: the dashboard's name, and
+# PR previews (ci_previews_host_pattern). production_hostnames are checked
+# apart, and the apps' domains in roles/coolify_apps.
+web_host_shared_zone: "{{ web_host_zone | lower in preview_tailnet_zones }}"
+web_host_preview_names: >-
+  {{ web_host_host_names | select('match', ci_previews_host_pattern) | list
+     + (web_host_host_names | select('equalto', coolify_dashboard_hostname | default('') | lower) | list
+        if coolify_dashboard | default('') == 'tailscale' else []) }}

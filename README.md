@@ -352,6 +352,7 @@ already works needs none of this.
 | `local_schema` | What the configuration needs |
 |---|---|
 | 1 | The first version: the settings of the old `local.yml`, as they were. |
+| 2 | `rahvo.app` in `preview_zones`, tailnet-only: Rahvo's previews at `pr-<n>.rahvo.app` and its main at `main.rahvo.app` ([Tailnet-only zones](#tailnet-only-zones)). |
 
 ### Without GitHub
 
@@ -548,6 +549,43 @@ Traefik reads the token through `CF_DNS_API_TOKEN_FILE`; a
 `CF_DNS_API_TOKEN` written into Coolify's proxy configuration by hand is
 removed. The HTTP challenge is removed too, `httpchallenge.entrypoint`
 included (in Traefik 3, that line alone turns it back on).
+
+**Several tailnet-only zones** on one host share its token file: Traefik
+has one DNS-01 token. Give that token every zone, in Cloudflare → My Profile →
+API Tokens → the token → *Edit* → *Zone Resources* (its value does not
+change, so the file stays as it is). Each zone gets its own certificate: a
+zone the token can't edit gets none, and the others keep theirs. The
+playbook's own token (Step 2) needs the zone too, to write its `*` record.
+
+**A zone shared with web-1.** A tailnet-only zone can also be
+`web_host_zone`: Rahvo's PR previews at `pr-<n>.rahvo.app` and its main at
+`main.rahvo.app`, on the tailnet, while `https://rahvo.app` stays on
+[web-1](#web-host-web-1), on the internet behind Access:
+
+```yaml
+preview_zones:
+  - zone: rahvo.app
+    tailnet: true
+```
+
+| Name | Record | Written by | Served by |
+|---|---|---|---|
+| `rahvo.app`, and any other of `web_host_hostnames` | proxied `CNAME` → web-1's tunnel | web-1's play | web-1, behind Access |
+| `*.rahvo.app` (`pr-<n>.rahvo.app`, `main.rahvo.app`) | grey `A` → the preview host's tailnet address | the preview host's play | the preview host's Traefik |
+
+DNS answers a name's own record before the wildcard, so the wildcard never
+touches production, and the playbook writes only `*.rahvo.app` there (and
+the DNS-01 challenge's `_acme-challenge` TXT, which Traefik removes). The
+previews stay one level deep, `pr-<n>.rahvo.app`, not under a sub-level
+like `*.preview.rahvo.app`: every tailnet-only zone works that way, one
+wildcard and one certificate per Cloudflare zone, and a sub-level would only
+make the names longer. The run stops if one of `web_host_hostnames` is a PR
+preview's name or the dashboard's, or if an app other than web-1's has one
+of them as its domain (`main.rahvo.app` there, for one). In Coolify, the app
+that builds Rahvo's branches gets *Preview URL Template*
+`pr-{{pr_id}}.rahvo.app` and the domain `https://main.rahvo.app`
+(with a `coolify_apps` entry, `zone: rahvo.app` and `preview_name: ""` set
+both).
 
 **From a zone behind Access to tailnet only:** add `tailnet: true` and rerun.
 The zone's records become grey `A` records; its Access application stays in
@@ -1738,7 +1776,9 @@ application on `web-1` builds. In `coolify_apps`, an entry with
 `web_host_hostnames`; Coolify's limits and networks of `ci-1` don't apply
 to it. TLS ends at Cloudflare, so its domain in Coolify is `http://rahvo.app`
 ([Why `http://` in Coolify](#why-http-in-coolify)). Its Postgres backups are
-not part of this play.
+not part of this play. Its zone may also hold the app's previews, on the
+tailnet only, around its hosts: see
+[A zone shared with web-1](#tailnet-only-zones).
 
 ### Set it up
 
