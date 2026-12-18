@@ -77,3 +77,7 @@ jobs:
         run: python3 tests/rahvo_backup.py
       - name: Rahvo backup settings
         run: ansible-playbook tests/rahvo_backup_settings.yml
+      - name: Pending changes notice script
+        run: python3 tests/preview_notice.py
+      - name: Pending changes notice settings
+        run: ansible-playbook tests/preview_notice_settings.yml

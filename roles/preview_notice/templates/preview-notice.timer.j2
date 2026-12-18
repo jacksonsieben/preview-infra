@@ -1,0 +1,11 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+[Unit]
+Description=Check main for changes to apply every {{ preview_notice_interval }}
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={{ preview_notice_interval }}
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target

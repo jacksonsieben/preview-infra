@@ -1,0 +1,161 @@
+---
+# The preview_notice role's settings and files: the checks that stop a run
+# before anything changes, the settings file (ntfy URL, request command), the
+# repository URL taken from the clone, the unit (its own user, no
+# privileges) and timer, and its place in site.yml. Offline: nothing reaches
+# a host.
+#
+#   ansible-playbook tests/preview_notice_settings.yml
+#
+# Task vars stand in for the local configuration; they win over the defaults
+# of vars_files.
+
+- name: Pending changes notice settings
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../group_vars/all/defaults.yml
+    - ../roles/preview_notice/defaults/main.yml
+  vars:
+    good:
+      preview_notice_repo_url: https://github.com/owner/preview-infra.git
+      preview_notice_plan_request: [runner, approve, request, preview.apply.plan, --sha, "{sha}"]
+      preview_notice_groups: [agent-broker]
+  tasks:
+    - name: Check the defaults
+      ansible.builtin.assert:
+        that:
+          - preview_notice_enabled | bool
+          - preview_notice_branch == 'main'
+          - preview_notice_plan_request == []
+          - preview_notice_groups == []
+          - preview_notice_user == 'preview-notice'
+
+    - name: Check that the repository URL comes from this clone's origin
+      ansible.builtin.assert:
+        that:
+          - preview_notice_repo_url == '' or preview_notice_repo_url is match('^https://')
+        fail_msg: "{{ preview_notice_repo_url }}"
+
+    - name: Check the repository URL of an SSH origin
+      ansible.builtin.assert:
+        that:
+          - (item.origin | regex_replace('^git@github[.]com:', 'https://github.com/')
+             | regex_replace('^ssh://git@github[.]com/', 'https://github.com/')) == item.url
+      loop:
+        - { origin: "git@github.com:owner/repo.git", url: "https://github.com/owner/repo.git" }
+        - { origin: "ssh://git@github.com/owner/repo.git", url: "https://github.com/owner/repo.git" }
+        - { origin: "https://github.com/owner/repo.git", url: "https://github.com/owner/repo.git" }
+
+    - name: Run the checks on good settings
+      ansible.builtin.include_role:
+        name: preview_notice
+        tasks_from: checks
+      vars:
+        preview_notice_repo_url: "{{ good.preview_notice_repo_url }}"
+        preview_notice_plan_request: "{{ good.preview_notice_plan_request }}"
+        preview_notice_groups: "{{ good.preview_notice_groups }}"
+
+    - name: Run the checks on wrong settings
+      ansible.builtin.include_tasks: preview_notice_wrong.yml
+      loop:
+        - why: no repository URL
+          set: { preview_notice_repo_url: "" }
+        - why: an SSH URL
+          set: { preview_notice_repo_url: "git@github.com:owner/preview-infra.git" }
+        - why: plain HTTP
+          set: { preview_notice_repo_url: "http://github.com/owner/preview-infra.git" }
+        - why: a credential in the URL
+          set: { preview_notice_repo_url: "https://user:token@github.com/owner/preview-infra.git" }
+        - why: a branch with ..
+          set: { preview_notice_branch: "main/../x" }
+        - why: a request command as a string
+          set: { preview_notice_plan_request: "runner approve request preview.apply.plan --sha {sha}" }
+        - why: a request command without {sha}
+          set: { preview_notice_plan_request: [runner, approve, request, preview.apply.plan] }
+        - why: a group as a string
+          set: { preview_notice_groups: agent }
+        - why: an interval with no unit
+          set: { preview_notice_interval: "10" }
+      loop_control:
+        loop_var: case
+        label: "{{ case.why }}"
+
+    - name: Check that every wrong setting stopped the run
+      ansible.builtin.assert:
+        that:
+          - preview_notice_checks_passed | default([]) == []
+        fail_msg: "Passed the checks: {{ preview_notice_checks_passed | default([]) }}"
+
+    - name: Check the settings file
+      ansible.builtin.assert:
+        that:
+          - config.repo_url == good.preview_notice_repo_url
+          - config.branch == 'main'
+          - config.ntfy_url == item.expected
+          - config.plan_request == good.preview_notice_plan_request
+          - config.applied_file == '/var/lib/preview-infra/applied'
+          - config.host == inventory_hostname
+        fail_msg: "{{ config }}"
+      vars:
+        preview_notice_repo_url: "{{ good.preview_notice_repo_url }}"
+        preview_notice_plan_request: "{{ good.preview_notice_plan_request }}"
+        preview_notice_ntfy_topic: "{{ item.topic }}"
+        preview_notice_ntfy_url: "{{ item.url }}"
+        config: "{{ lookup('ansible.builtin.template', '../roles/preview_notice/templates/config.json.j2') | from_json }}"
+      loop:
+        - { topic: "", url: https://ntfy.sh, expected: "" }
+        - { topic: abc, url: https://ntfy.sh, expected: https://ntfy.sh/abc }
+        - { topic: abc, url: "https://ntfy.example/", expected: "https://ntfy.example/abc" }
+
+    - name: Check that the ntfy topic follows the CI hosts' by default
+      ansible.builtin.assert:
+        that:
+          - (lookup('ansible.builtin.template', '../roles/preview_notice/templates/config.json.j2') | from_json).ntfy_url
+            == 'https://ntfy.sh/shared'
+      vars:
+        ci_host_ntfy_topic: shared
+        preview_notice_repo_url: "{{ good.preview_notice_repo_url }}"
+
+    - name: Check the unit and the timer
+      ansible.builtin.assert:
+        that:
+          - "'ExecStart=/usr/local/bin/preview-notice' in service"
+          - "'User=preview-notice' in service"
+          - "'Group=preview-notice' in service"
+          - "'NoNewPrivileges=yes' in service"
+          - "'CapabilityBoundingSet=' in service"
+          - "'ProtectSystem=strict' in service"
+          - "'ProtectHome=yes' in service"
+          - "'StateDirectory=preview-notice' in service"
+          - "'Environment=PREVIEW_NOTICE_CONFIG=/etc/preview-notice/config.json' in service"
+          - service | select('match', '^SupplementaryGroups=') | list == []
+          - "'OnUnitActiveSec=10min' in timer"
+        fail_msg: "{{ service }}"
+      vars:
+        service: "{{ lookup('ansible.builtin.template', '../roles/preview_notice/templates/preview-notice.service.j2').splitlines() }}"
+        timer: "{{ lookup('ansible.builtin.template', '../roles/preview_notice/templates/preview-notice.timer.j2').splitlines() }}"
+
+    - name: Check the broker's group in the unit
+      ansible.builtin.assert:
+        that:
+          - "'SupplementaryGroups=agent-broker' in service"
+      vars:
+        preview_notice_groups: "{{ good.preview_notice_groups }}"
+        service: "{{ lookup('ansible.builtin.template', '../roles/preview_notice/templates/preview-notice.service.j2').splitlines() }}"
+
+    - name: Check the applied commit
+      ansible.builtin.assert:
+        that:
+          - preview_notice_applied_sha is match('^([0-9a-f]{40})?$')
+
+    # The commit is recorded after everything else on the preview host.
+    - name: Check the role's place in site.yml
+      ansible.builtin.assert:
+        that:
+          - play.tasks[-1]['ansible.builtin.include_role'].name == 'preview_notice'
+          - play.tasks[-1].when is not defined
+        fail_msg: "{{ play.tasks[-1] | to_json }}"
+      vars:
+        play: "{{ lookup('ansible.builtin.file', '../site.yml') | from_yaml | selectattr('name', 'eq', 'Preview host') | first }}"

@@ -67,6 +67,13 @@
         coolify_server_image_only: true
       when: web_host_address | length > 0
 
+    # Last: records the commit this run applied, where the pending changes
+    # start, and sets up the notice of the next ones (README, Pending changes
+    # notice).
+    - name: The notice of changes to apply
+      ansible.builtin.include_role:
+        name: preview_notice
+
 # The remote host's base (firewall, sshd, updates, swap, memory floor, Docker),
 # its GitHub Actions runners and the PR previews it runs for the preview
 # host's Coolify. Run it alone with --limit ci, except the first time the

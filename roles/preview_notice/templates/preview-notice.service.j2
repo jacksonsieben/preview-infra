@@ -1,0 +1,45 @@
+# Managed by Ansible (preview-infra). Local edits are overwritten.
+#
+# Fetches main over HTTPS and posts one ntfy notice per commit with changes
+# this host has not applied (README, Pending changes notice). Its own user, no
+# sudo, nothing from the repository is run: no checkout, no hook.
+[Unit]
+Description=Notice of changes on main not applied to this host
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/preview-notice
+User={{ preview_notice_user }}
+Group={{ preview_notice_user }}
+{% if preview_notice_groups | length > 0 %}
+SupplementaryGroups={{ preview_notice_groups | join(' ') }}
+{% endif %}
+Environment=PREVIEW_NOTICE_CONFIG={{ preview_notice_config_file }}
+Environment=PREVIEW_NOTICE_STATE={{ preview_notice_state_dir }}
+Environment=HOME={{ preview_notice_state_dir }}
+StateDirectory={{ preview_notice_state_dir | basename }}
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Nice=10

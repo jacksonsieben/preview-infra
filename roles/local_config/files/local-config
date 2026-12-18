@@ -44,6 +44,7 @@ PREFIXES = [
     ("rahvo_backup_", "web.yml"),
     ("coolify_", "preview.yml"),
     ("github_runner", "preview.yml"),
+    ("preview_notice_", "preview.yml"),
 ]
 
 # The settings that find the configuration: they can't be in it.

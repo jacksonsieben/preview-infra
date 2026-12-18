@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Warn on ntfy when main has changes this host has not applied yet.
+
+    preview-notice            # one check (preview-notice.timer)
+
+Runs as its own user, `preview-notice`, with no sudo and nothing to run from
+the repository. It only:
+
+  1. fetches main over HTTPS, with no credential, into a bare repository in
+     its state folder (no checkout, no hooks, HTTPS only);
+  2. checks that main moved forward (fast-forward) from the last commit it saw;
+  3. reads the history: which files changed, how many commits, and
+     `local_schema_required` in group_vars/all/defaults.yml (`git show`, as
+     text: a migration when the number changed);
+  4. with the broker, asks for `preview.apply.plan` of that commit (the
+     command in `plan_request`, `{sha}` replaced);
+  5. posts one notice to ntfy.
+
+One notice and one request per commit of main: what was done is written to
+state.json before the next step, so a failed step is retried on the next run
+and a done one never again. Silence when the new commits only touch files the
+playbook does not apply (IGNORED). An alert when main's history was rewritten:
+no request then.
+
+The pending changes start at the commit last applied to this host (the file
+`applied_file`, written by the playbook and by preview-apply), or, without it,
+at the first commit this script saw.
+
+Settings: the JSON file in PREVIEW_NOTICE_CONFIG (/etc/preview-notice/config.json):
+repo_url, branch, ntfy_url (empty: the journal only), plan_request (a list,
+empty: no request), applied_file, host. State: PREVIEW_NOTICE_STATE
+(/var/lib/preview-notice).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+# Files the playbook does not apply: a change only to these is silent.
+IGNORED_FILES = {"README.md", "LICENSE", "AGENTS.md", "local.example.yml"}
+IGNORED_DIRS = ("tests/", ".github/")
+
+# Where the version of the local configuration lives, and its line.
+SCHEMA_FILE = "group_vars/all/defaults.yml"
+SCHEMA_LINE = re.compile(r"^local_schema_required:\s*(\d+)\s*(?:#.*)?$", re.MULTILINE)
+
+SHA = re.compile(r"^[0-9a-f]{40}$")
+BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+# The only protocol git may use. A test sets "file".
+PROTOCOL = "https"
+
+# git never asks for a password, never reads the user's or the system's
+# configuration, and never runs a hook.
+GIT_ENV = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_ASKPASS": "/bin/false",
+    "SSH_ASKPASS": "/bin/false",
+}
+
+
+class Failure(Exception):
+    """A step failed: the run exits non-zero and the next one retries it."""
+
+
+def git_config():
+    return [
+        "-c", "core.hooksPath=" + os.devnull,
+        "-c", "credential.helper=",
+        "-c", "protocol.allow=never",
+        "-c", f"protocol.{PROTOCOL}.allow=always",
+        "-c", "core.fsmonitor=false",
+        "-c", "transfer.fsckObjects=true",
+    ]
+
+
+def git(repo, *args, check=True):
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    environment.update(GIT_ENV)
+    result = subprocess.run(
+        ["git", "--git-dir", repo, *git_config(), *args],
+        capture_output=True, text=True, env=environment)
+    if check and result.returncode != 0:
+        raise Failure(f"git {args[0]}: {result.stderr.strip() or result.returncode}")
+    return result
+
+
+def load_config(path):
+    try:
+        with open(path) as handle:
+            config = json.load(handle)
+    except OSError as error:
+        raise Failure(f"no settings: {error}") from error
+    url = config.get("repo_url", "")
+    if not url.startswith(PROTOCOL + "://") or "@" in url.split("://", 1)[1].split("/", 1)[0]:
+        raise Failure(f"repo_url must be a {PROTOCOL}:// URL with no credential: {url!r}")
+    branch = config.get("branch", "main")
+    if not BRANCH.match(branch) or ".." in branch:
+        raise Failure(f"not a branch name: {branch!r}")
+    request = config.get("plan_request", [])
+    if not isinstance(request, list) or not all(isinstance(a, str) for a in request):
+        raise Failure("plan_request must be a list of strings")
+    return {
+        "repo_url": url,
+        "branch": branch,
+        "ntfy_url": config.get("ntfy_url", ""),
+        "plan_request": request,
+        "applied_file": config.get("applied_file", ""),
+        "host": config.get("host", "preview host"),
+    }
+
+
+def load_state(path):
+    try:
+        with open(path) as handle:
+            state = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(path, state):
+    part = path + ".part"
+    with open(part, "w") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(part, path)
+
+
+def fetch(repo, config):
+    """main of the repository at repo_url, into refs/notice/main: its SHA."""
+    if not os.path.isdir(repo):
+        subprocess.run(["git", "init", "--quiet", "--bare", repo], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+        # git init copies sample hooks: none is ever run (core.hooksPath), and
+        # none is kept.
+        hooks = os.path.join(repo, "hooks")
+        for name in os.listdir(hooks) if os.path.isdir(hooks) else []:
+            os.remove(os.path.join(hooks, name))
+    ref = f"refs/notice/{config['branch']}"
+    git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+        config["repo_url"], f"+refs/heads/{config['branch']}:{ref}")
+    sha = git(repo, "rev-parse", "--verify", ref + "^{commit}").stdout.strip()
+    if not SHA.match(sha):
+        raise Failure(f"not a commit: {sha!r}")
+    return sha
+
+
+def is_ancestor(repo, older, newer):
+    return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def exists(repo, sha):
+    return git(repo, "cat-file", "-e", sha + "^{commit}", check=False).returncode == 0
+
+
+def changed_files(repo, base, head):
+    out = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+              "--name-only", "-z", base, head).stdout
+    return sorted(name for name in out.split("\0") if name)
+
+
+def ignored(path):
+    return path in IGNORED_FILES or path.startswith(IGNORED_DIRS)
+
+
+def area(path):
+    """What a file belongs to: its role, or its top-level name."""
+    parts = path.split("/")
+    if parts[0] == "roles" and len(parts) > 1:
+        return parts[1]
+    return parts[0]
+
+
+def schema(repo, sha):
+    """local_schema_required at that commit, or None."""
+    result = git(repo, "show", f"{sha}:{SCHEMA_FILE}", check=False)
+    match = SCHEMA_LINE.search(result.stdout) if result.returncode == 0 else None
+    return int(match.group(1)) if match else None
+
+
+def read_applied(path):
+    if not path:
+        return None
+    try:
+        with open(path) as handle:
+            sha = handle.read().strip()
+    except OSError:
+        return None
+    return sha if SHA.match(sha) else None
+
+
+def compare_url(repo_url, base, head):
+    match = re.match(r"^https://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", repo_url)
+    return f"https://github.com/{match.group(1)}/compare/{base[:12]}...{head[:12]}" if match else ""
+
+
+def post(config, title, message, priority="default", tags="", click=""):
+    print(f"{title}\n{message}")
+    if not config["ntfy_url"]:
+        return
+    headers = {"Title": title, "Priority": priority}
+    if tags:
+        headers["Tags"] = tags
+    if click:
+        headers["Click"] = click
+    request = urllib.request.Request(config["ntfy_url"], data=message.encode(),
+                                     method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=20):
+            pass
+    except OSError as error:
+        raise Failure(f"ntfy: {error}") from error
+
+
+def request_plan(config, sha):
+    """Asks the broker for preview.apply.plan of sha: the command's output."""
+    command = [arg.replace("{sha}", sha) for arg in config["plan_request"]]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failure(f"plan request: {error}") from error
+    if result.returncode != 0:
+        raise Failure(f"plan request: exit {result.returncode}: {result.stderr.strip()[:300]}")
+    return result.stdout.strip()[:200]
+
+
+def pending(repo, state, head, applied):
+    """Where the pending changes start, and a warning about it, if any.
+
+    The applied commit, or where it left main; without it, the first commit
+    seen (state's base), as long as it is still in main's history.
+    """
+    known = state.get("base")
+    if not (known and exists(repo, known) and is_ancestor(repo, known, head)):
+        known = head
+    if applied and exists(repo, applied):
+        if is_ancestor(repo, applied, head):
+            return applied, ""
+        base = git(repo, "merge-base", applied, head, check=False).stdout.strip()
+        return (base if SHA.match(base) else known), f"The applied commit {applied[:12]} is not on main."
+    if applied:
+        return known, f"The applied commit {applied[:12]} is unknown to main."
+    return known, ""
+
+
+def check(config, state_dir):
+    repo = os.path.join(state_dir, "repo.git")
+    state_path = os.path.join(state_dir, "state.json")
+    state = load_state(state_path)
+    head = fetch(repo, config)
+    seen = state.get("seen")
+    short = head[:12]
+    host = config["host"]
+
+    if seen == head and state.get("done") == head:
+        return 0
+
+    # First run: nothing to compare with but what was applied.
+    applied = read_applied(config["applied_file"])
+    if not seen and not applied:
+        state.update(seen=head, base=head, done=head)
+        save_state(state_path, state)
+        print(f"first run: main at {short}, nothing to compare with yet")
+        return 0
+
+    if seen and seen != head and exists(repo, seen) and not is_ancestor(repo, seen, head):
+        if state.get("alerted") != head:
+            post(config, f"{host}: main was rewritten",
+                 f"main is at {short}, and {seen[:12]}, which this host saw on main, is no longer "
+                 "in its history. No plan was requested: check main before applying anything.",
+                 priority="high", tags="warning")
+            state["alerted"] = head
+        state.update(seen=head, done=head)
+        save_state(state_path, state)
+        return 0
+    if seen and seen != head and not exists(repo, seen):
+        # The bare repository was lost: start from what was applied.
+        seen = None
+
+    base, warning = pending(repo, state, head, applied)
+    if base == head:
+        state.update(seen=head, base=head, done=head)
+        save_state(state_path, state)
+        print(f"main at {short}: nothing pending")
+        return 0
+
+    since = seen if seen and seen != head and is_ancestor(repo, base, seen) else base
+    new = changed_files(repo, since, head)
+    files = changed_files(repo, base, head)
+    if all(ignored(f) for f in new) or all(ignored(f) for f in files):
+        state.update(seen=head, done=head)
+        save_state(state_path, state)
+        print(f"main at {short}: only {', '.join(new) or 'no file'} changed, no notice")
+        return 0
+
+    state["seen"] = head
+    save_state(state_path, state)
+
+    request_note = ""
+    failure = None
+    if config["plan_request"]:
+        if state.get("requested") != head:
+            try:
+                answer = request_plan(config, head)
+            except Failure as error:
+                failure = error
+                request_note = f"The plan request failed ({error}): it is retried on the next run."
+            else:
+                state["requested"] = head
+                save_state(state_path, state)
+                request_note = "Plan requested (preview.apply.plan)" + (f": {answer}" if answer else ".")
+        else:
+            request_note = "Plan requested (preview.apply.plan)."
+
+    if state.get("notified") != head:
+        count = int(git(repo, "rev-list", "--count", f"{base}..{head}").stdout.strip())
+        areas = sorted({area(f) for f in files if not ignored(f)})
+        before, after = schema(repo, base), schema(repo, head)
+        migration = before != after
+        lines = [
+            f"{count} commit{'s' if count != 1 else ''} on main not applied, up to {short} ({head}).",
+            f"Areas: {', '.join(areas)}.",
+            (f"Migration: local_schema {before if before is not None else '?'} → {after if after is not None else '?'}: "
+             "the configuration pull request must be merged first.") if migration else "No migration.",
+        ]
+        if warning:
+            lines.append(warning)
+        if request_note:
+            lines.append(request_note)
+        post(config, f"{host}: {count} change{'s' if count != 1 else ''} to apply",
+             "\n".join(lines),
+             priority="high" if migration or warning else "default",
+             tags="arrow_up" + (",warning" if migration or warning else ""),
+             click=compare_url(config["repo_url"], base, head))
+        state["notified"] = head
+        save_state(state_path, state)
+
+    if failure:
+        raise failure
+    if not config["plan_request"] or state.get("requested") == head:
+        state["done"] = head
+        save_state(state_path, state)
+    return 0
+
+
+def main(argv):
+    if len(argv) != 1:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    try:
+        config = load_config(os.environ.get("PREVIEW_NOTICE_CONFIG", "/etc/preview-notice/config.json"))
+        return check(config, os.environ.get("PREVIEW_NOTICE_STATE", "/var/lib/preview-notice"))
+    except Failure as error:
+        print(f"preview-notice: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

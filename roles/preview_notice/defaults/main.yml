@@ -1,0 +1,19 @@
+---
+# The settings you would change are in group_vars/all/defaults.yml, section
+# "Pending changes notice". These follow from them.
+
+# The script's own user: no shell, no sudo, no group of the host's but
+# preview_notice_groups. Its home is the state folder systemd creates.
+preview_notice_user: preview-notice
+preview_notice_state_dir: /var/lib/preview-notice
+preview_notice_config_dir: /etc/preview-notice
+preview_notice_config_file: "{{ preview_notice_config_dir }}/config.json"
+
+# The commit last applied to this host: the playbook writes the one it runs
+# from, and preview-apply the one it applied. preview-notice only reads it.
+preview_notice_applied_dir: /var/lib/preview-infra
+preview_notice_applied_file: "{{ preview_notice_applied_dir }}/applied"
+
+# The commit this playbook runs from, read on the machine that runs it: empty
+# outside a git clone.
+preview_notice_applied_sha: "{{ lookup('ansible.builtin.pipe', 'git -C ' ~ (playbook_dir | quote) ~ ' rev-parse --verify --quiet HEAD 2>/dev/null || true') }}"

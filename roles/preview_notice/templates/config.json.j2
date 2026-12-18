@@ -1,0 +1,8 @@
+{{ {
+  "repo_url": preview_notice_repo_url,
+  "branch": preview_notice_branch,
+  "ntfy_url": (preview_notice_ntfy_url | regex_replace('/+$', '') ~ '/' ~ preview_notice_ntfy_topic) if preview_notice_ntfy_topic else '',
+  "plan_request": preview_notice_plan_request,
+  "applied_file": preview_notice_applied_file,
+  "host": inventory_hostname,
+} | to_nice_json }}

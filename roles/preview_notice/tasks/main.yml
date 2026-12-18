@@ -1,0 +1,116 @@
+---
+# preview-notice (README, Pending changes notice): a timer, as its own user
+# with no sudo, fetches main over HTTPS and posts one ntfy notice per commit
+# with changes this host has not applied, and asks the broker for
+# preview.apply.plan of it when preview_notice_plan_request is set. It runs
+# nothing from the repository. preview_notice_enabled false takes it down.
+
+- name: Check the notice settings
+  ansible.builtin.include_tasks: checks.yml
+  when: preview_notice_enabled | bool
+
+- name: Set up the notice
+  when: preview_notice_enabled | bool
+  block:
+    - name: Install git
+      ansible.builtin.package:
+        name: git
+        state: present
+
+    - name: Create the notice user
+      ansible.builtin.user:
+        name: "{{ preview_notice_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ preview_notice_state_dir }}"
+        create_home: false
+        password: "!"
+
+    - name: Create the notice folders
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ preview_notice_config_dir }}", group: "{{ preview_notice_user }}", mode: "0750" }
+        - { path: "{{ preview_notice_applied_dir }}", group: root, mode: "0755" }
+      # A check run on a new host has not created the user yet.
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # Root's, so the user can't change what it runs.
+    - name: Install preview-notice
+      ansible.builtin.copy:
+        src: preview-notice
+        dest: /usr/local/bin/preview-notice
+        owner: root
+        group: root
+        mode: "0755"
+
+    # The ntfy topic is a secret: readable by root and the notice user only.
+    - name: Write preview-notice's settings
+      ansible.builtin.template:
+        src: config.json.j2
+        dest: "{{ preview_notice_config_file }}"
+        owner: root
+        group: "{{ preview_notice_user }}"
+        mode: "0640"
+      no_log: true
+      diff: false
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # The commit this run applies: where the pending changes start. Written
+    # at the end of the play (site.yml), after everything else applied.
+    - name: Record the applied commit
+      ansible.builtin.copy:
+        content: "{{ preview_notice_applied_sha }}\n"
+        dest: "{{ preview_notice_applied_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+      when: preview_notice_applied_sha is match('^[0-9a-f]{40}$')
+
+    - name: Install the notice service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - preview-notice.service
+        - preview-notice.timer
+      notify: Reload systemd
+
+    - name: Apply systemd changes before enabling the notice timer
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the notice timer
+      ansible.builtin.systemd_service:
+        name: preview-notice.timer
+        enabled: true
+        state: started
+      # A check run on a new host has not written the units yet.
+      ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Take the notice down
+  when: not (preview_notice_enabled | bool)
+  block:
+    - name: Stop the notice timer
+      ansible.builtin.systemd_service:
+        name: preview-notice.timer
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove preview-notice
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/preview-notice.timer
+        - /etc/systemd/system/preview-notice.service
+        - /usr/local/bin/preview-notice
+        - "{{ preview_notice_config_dir }}"
+      notify: Reload systemd
