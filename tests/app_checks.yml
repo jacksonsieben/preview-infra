@@ -37,6 +37,14 @@
       - {why: an app on web-1 with a zone, apps: ["{{ rahvo | combine({'zone': 'example.com'}) }}"]}
       - {why: web-1 named as ci-1 in Coolify, web_host_coolify_server: ci-1, apps: ["{{ rahvo | combine({'server': 'ci-1'}) }}"]}
       - {why: an entry of preview_apps, apps: [], preview_apps: [{name: x, repository: you/x}]}
+      - why: a host of web-1 on the zone it shares with the previews
+        web_host_hostnames: [rahvo.app, www.rahvo.app]
+        preview_zones: [{zone: example.dev}, {zone: rahvo.app, tailnet: true}]
+        apps: [{repo: you/x, project: X, zone: rahvo.app, preview_name: "", domains: [www.rahvo.app]}]
+      - why: main of a previews app on a host of web-1
+        web_host_hostnames: [rahvo.app, main.rahvo.app]
+        preview_zones: [{zone: example.dev}, {zone: rahvo.app, tailnet: true}]
+        apps: [{repo: you/x, project: X, zone: rahvo.app, preview_name: ""}]
   tasks:
     - name: Read the defaults and a setup shaped like production's
       ansible.builtin.include_vars:
@@ -74,6 +82,23 @@
         coolify_apps:
           - "{{ site }}"
           - "{{ rahvo }}"
+
+    # rahvo.app shared: web-1 serves the apex and www, and the previews of
+    # Rahvo's build app (and its main, at main.rahvo.app) are on the
+    # tailnet-only wildcard of the same zone (README, Tailnet-only zones).
+    - name: Check previews on the tailnet-only zone of web-1
+      ansible.builtin.include_role:
+        name: coolify_apps
+        tasks_from: checks
+      vars:
+        web_host_address: "{{ web_host_test_address }}"
+        web_host_zone: rahvo.app
+        web_host_hostnames: [rahvo.app, www.rahvo.app]
+        preview_zones: [{zone: example.dev}, {zone: rahvo.app, tailnet: true}]
+        coolify_apps:
+          - "{{ site }}"
+          - "{{ rahvo | combine({'domains': ['rahvo.app', 'www.rahvo.app']}) }}"
+          - {repo: you/rahvo, name: rahvo-main, project: Rahvo, zone: rahvo.app, preview_name: "", port: 8080}
 
     - name: Check that each wrong setup stops the run
       ansible.builtin.include_tasks: app_checks_wrong.yml

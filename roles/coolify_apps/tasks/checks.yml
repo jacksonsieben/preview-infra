@@ -91,7 +91,9 @@
 # (preview_wildcard, or a zone of preview_zones). A zone whose previews moved
 # to ci-1 routes its wildcard there instead. The app on ci-1 is skipped: its
 # domain only gives Coolify the scheme of the preview URLs. So is an app on
-# web-1, whose hosts are routed by web-1's tunnel (checked above).
+# web-1, whose hosts are routed by web-1's tunnel (checked above). A host of
+# web-1 on a tailnet-only zone it shares (rahvo.app) is one label under that
+# zone's wildcard, but its own record sends it to web-1: never routed here.
 - name: Check that every domain of the applications is routed here
   ansible.builtin.assert:
     that: coolify_unrouted | length == 0
@@ -99,9 +101,11 @@
       {{ item.name | default(item.repo) }}: {{ coolify_unrouted | join(', ') }}
       has no route to this host. Add it to production_hostnames, or use a
       first-level name of `domain` or of a zone in preview_zones
-      ({{ coolify_wildcards | join(', ') }}).
+      ({{ coolify_wildcards | join(', ') }}) that is not one of web-1's
+      hosts (web_host_hostnames).
     quiet: true
   vars:
+    coolify_web_hosts: "{{ web_host_hostnames | map('lower') | list if web_host_address | length > 0 else [] }}"
     coolify_ci_zones: "{{ ci_previews_zones | map('lower') | list if ci_previews_enabled | bool else [] }}"
     coolify_wildcards: >-
       {%- set out = [] -%}
@@ -122,7 +126,7 @@
       {%- for name in names -%}
         {%- set name = name | lower -%}
         {%- set parent = name.split('.', 1)[1] if '.' in name else '' -%}
-        {%- if name not in hosts and ('*.' ~ parent) not in coolify_wildcards -%}
+        {%- if name in coolify_web_hosts or (name not in hosts and ('*.' ~ parent) not in coolify_wildcards) -%}
           {%- set _ = out.append(name) -%}
         {%- endif -%}
       {%- endfor -%}

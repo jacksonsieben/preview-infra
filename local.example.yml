@@ -9,7 +9,7 @@
 
 # The version of these settings: the local_schema_required of the clone that
 # reads them (README, Versions).
-local_schema: 1
+local_schema: 2
 
 # A zone on your Cloudflare account. Previews land on pr-<n>-preview.<domain>.
 domain: example.com
@@ -88,9 +88,14 @@ coolify_apps:
 #
 # Or a zone served on your tailnet only, with no tunnel and no Access login:
 # its names point at a tailnet address and Traefik gets its certificates
-# through DNS-01 (README, Tailnet-only zones).
+# through DNS-01 (README, Tailnet-only zones). The DNS-01 token covers every
+# such zone. One may be web-1's zone too (web_host_zone below): Rahvo's
+# previews at pr-<n>.rahvo.app and its main at main.rahvo.app, on the
+# tailnet, beside production at https://rahvo.app on web-1.
 # preview_zones:
 #   - zone: example.dev
+#     tailnet: true
+#   - zone: rahvo.app
 #     tailnet: true
 
 # GitHub Actions runner for your private repositories (README, GitHub Actions

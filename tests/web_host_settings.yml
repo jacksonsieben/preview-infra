@@ -23,6 +23,8 @@
       - {why: a host of production_hostnames, web_host_hostnames: [rahvo.app, main.rahvo.app]}
       - {why: no Access e-mail, web_host_access_emails: []}
       - {why: ci-1's tunnel, web_host_tunnel_name: ci-1-previews}
+      - {why: a PR preview's name on the shared zone, web_host_zone: example.net, web_host_hostnames: [example.net, pr-12.example.net]}
+      - {why: the dashboard's name on the shared zone, web_host_zone: example.net, web_host_hostnames: [example.net, coolify.example.net]}
       - {why: the preview host's tunnel, web_host_tunnel_name: preview-host}
   tasks:
     # set_fact wins over vars_files; play vars would not.
@@ -31,7 +33,9 @@
         domain: example.com
         production_hostnames: [example.com, main.rahvo.app]
         preview_access_emails: [you@example.com]
-        preview_zones: [{zone: Example.dev}]
+        preview_zones: [{zone: Example.dev}, {zone: Example.net, tailnet: true}]
+        coolify_dashboard: tailscale
+        coolify_dashboard_hostname: coolify.example.net
         ci_previews_enabled: true
         ci_previews_zones: [example.org]
         web_host_zone: Rahvo.app
@@ -70,6 +74,16 @@
       ansible.builtin.include_role:
         name: web_host
         tasks_from: checks
+
+    # A tailnet-only zone of the previews can be web-1's too: the previews'
+    # `*.<zone>` A record, and web-1's own records for its hosts.
+    - name: Check web-1 on a tailnet-only zone of the previews
+      ansible.builtin.include_role:
+        name: web_host
+        tasks_from: checks
+      vars:
+        web_host_zone: example.net
+        web_host_hostnames: [example.net, www.example.net]
 
     - name: Check that each wrong setup stops the run
       ansible.builtin.include_tasks: web_host_wrong.yml

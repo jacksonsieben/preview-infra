@@ -27,7 +27,7 @@ local_config_path: "{{ (local_config | expanduser | realpath) if local_config el
 # has the same number in `local_schema`, or the playbook stops before it
 # changes anything. A pull request that needs something new in the
 # configuration raises this by one (README, Versions).
-local_schema_required: 1
+local_schema_required: 2
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -170,6 +170,10 @@ coolify_dns_token_file: /etc/preview-infra/cloudflare-dns-token
 # records to the tailnet address of the host that serves each name, and
 # certificates through Cloudflare DNS-01. Whoever is on the tailnet (and the
 # ACL lets in) opens it; nobody else does. access_emails is not needed then.
+# Every tailnet-only zone of a host shares its DNS-01 token
+# (coolify_dns_token_file): give that token each of them. Such a zone can
+# also be web_host_zone (rahvo.app): web-1 keeps its own records there, and
+# the previews get the rest of the wildcard (README, Web host (web-1)).
 # ---------------------------------------------------------------------------
 preview_zones: []
 
@@ -529,6 +533,10 @@ web_host_coolify_key: ""
 # the zone itself unless you list others on it. Each gets a route on web-1's
 # tunnel and a proxied CNAME to it, which replaces the record the name had.
 # Then give the application that domain in Coolify, as http://<host>.
+# The zone may also be a tailnet-only zone of preview_zones (its previews and
+# main there, at pr-<n>.<zone> and main.<zone>), not any other zone of the
+# preview host or ci-1; web_host_hostnames then can't be a PR preview's name
+# or the dashboard's, and no app outside web-1 can have one of them.
 web_host_zone: ""
 web_host_hostnames: ["{{ web_host_zone }}"]
 
