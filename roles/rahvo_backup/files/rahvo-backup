@@ -22,7 +22,10 @@ age file, then streams a fresh dump into a throwaway Postgres container of the
 same image (no network, no volume kept) and compares the number of tables.
 
 Any failure exits non-zero: systemd then starts rahvo-backup-alert@, which
-posts to RAHVO_BACKUP_NTFY_URL (empty: the journal only).
+posts to RAHVO_BACKUP_NTFY_URL (empty: the journal only). OnFailure= starts it
+once, so the post itself is tried RAHVO_BACKUP_ALERT_TRIES times (5), waiting
+RAHVO_BACKUP_ALERT_WAIT seconds (30) after the first miss, doubled after each;
+if every try fails it exits 1, and the journal keeps the warning.
 """
 import datetime
 import fcntl
@@ -325,20 +328,30 @@ def alert(unit):
     message = f"{unit} failed on {host}.\n{lines}".strip()
     print(message)
     if not url:
-        return
-    request = urllib.request.Request(url, data=message.encode(), method="POST", headers={
-        "Title": f"{host}: Rahvo backup failed",
-        "Priority": "high",
-        "Tags": "warning",
-    })
-    with urllib.request.urlopen(request, timeout=20):
-        pass
+        return True
+    tries = max(1, int(os.environ.get("RAHVO_BACKUP_ALERT_TRIES", "") or 5))
+    wait = float(os.environ.get("RAHVO_BACKUP_ALERT_WAIT", "") or 30)
+    for attempt in range(1, tries + 1):
+        request = urllib.request.Request(url, data=message.encode(), method="POST", headers={
+            "Title": f"{host}: Rahvo backup failed",
+            "Priority": "high",
+            "Tags": "warning",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=20):
+                return True
+        except Exception as e:  # HTTP error, DNS, timeout: all worth another try
+            print(f"ntfy: try {attempt}/{tries} failed: {e.__class__.__name__}: {e}", file=sys.stderr)
+        if attempt < tries:
+            time.sleep(wait)
+            wait *= 2
+    print(f"ntfy: gave up after {tries} tries; the warning is only in this journal", file=sys.stderr)
+    return False
 
 
 def main(argv):
     if len(argv) >= 2 and argv[1] == "alert" and len(argv) == 3:
-        alert(argv[2])
-        return 0
+        return 0 if alert(argv[2]) else 1
     if len(argv) != 2 or argv[1] not in ("dump", "restore-test"):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2

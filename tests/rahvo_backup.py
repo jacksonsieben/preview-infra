@@ -283,10 +283,16 @@ def test_restore(env):
 
 class Ntfy(BaseHTTPRequestHandler):
     posts = []
+    fail = 0  # how many of the next posts get a 503
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         Ntfy.posts.append((self.path, self.headers["Title"], body))
+        if Ntfy.fail > 0:
+            Ntfy.fail -= 1
+            self.send_response(503)
+            self.end_headers()
+            return
         self.send_response(200)
         self.end_headers()
 
@@ -309,6 +315,23 @@ def test_alert(env):
               "rahvo-backup.service failed on web-1" in body and "pg_dump exited with 1" in body, True)
         result, _ = env.run("alert", "rahvo-backup.service", RAHVO_BACKUP_NTFY_URL="")
         check("alert without a topic: journal only", (result.returncode, len(Ntfy.posts)), (0, 1))
+
+        Ntfy.posts.clear()
+        Ntfy.fail = 2
+        result, _ = env.run("alert", "rahvo-backup.service", RAHVO_BACKUP_NTFY_URL=url,
+                            RAHVO_BACKUP_ALERT_WAIT="0.01")
+        check("alert, ntfy down twice: exit 0", result.returncode, 0)
+        check("alert, ntfy down twice: third try lands", len(Ntfy.posts), 3)
+        check("alert, ntfy down twice: says so", "try 2/5 failed" in result.stderr, True)
+
+        Ntfy.posts.clear()
+        Ntfy.fail = 99
+        result, _ = env.run("alert", "rahvo-backup.service", RAHVO_BACKUP_NTFY_URL=url,
+                            RAHVO_BACKUP_ALERT_TRIES="3", RAHVO_BACKUP_ALERT_WAIT="0.01")
+        Ntfy.fail = 0
+        check("alert, ntfy down: exit 1", result.returncode, 1)
+        check("alert, ntfy down: three tries", len(Ntfy.posts), 3)
+        check("alert, ntfy down: gives up in the journal", "gave up after 3 tries" in result.stderr, True)
     finally:
         server.shutdown()
 
