@@ -97,7 +97,7 @@
           - config.plan_request == good.preview_notice_plan_request
           - config.applied_file == '/var/lib/preview-infra/applied'
           - config.host == inventory_hostname
-        fail_msg: "{{ config }}"
+        fail_msg: "{{ config | to_json }}"
       vars:
         preview_notice_repo_url: "{{ good.preview_notice_repo_url }}"
         preview_notice_plan_request: "{{ good.preview_notice_plan_request }}"
@@ -132,7 +132,7 @@
           - "'Environment=PREVIEW_NOTICE_CONFIG=/etc/preview-notice/config.json' in service"
           - service | select('match', '^SupplementaryGroups=') | list == []
           - "'OnUnitActiveSec=10min' in timer"
-        fail_msg: "{{ service }}"
+        fail_msg: "{{ service | join(' | ') }}"
       vars:
         service: "{{ lookup('ansible.builtin.template', '../roles/preview_notice/templates/preview-notice.service.j2').splitlines() }}"
         timer: "{{ lookup('ansible.builtin.template', '../roles/preview_notice/templates/preview-notice.timer.j2').splitlines() }}"
