@@ -253,6 +253,48 @@ github_runner_token: >-
          if github_runner_token_ref else '') }}
 
 # ---------------------------------------------------------------------------
+# Pending changes notice (README, Pending changes notice)
+#
+# A timer on the preview host, as its own user `preview-notice` with no sudo,
+# fetches main over HTTPS (no credential) and posts one ntfy notice per commit
+# of main with changes this host has not applied: how many commits, the SHA,
+# the areas touched and whether local_schema changed. Silent when only
+# README.md, LICENSE, AGENTS.md, local.example.yml, tests/ or .github/
+# changed; an alert when main's history was rewritten. Nothing from the
+# repository runs: no checkout, no hook.
+# ---------------------------------------------------------------------------
+preview_notice_enabled: true
+
+# The public repository, over HTTPS: by default the origin of the clone the
+# playbook runs from (an SSH origin on GitHub becomes its HTTPS URL).
+preview_notice_repo_url: >-
+  {{ lookup('ansible.builtin.pipe', 'git -C ' ~ (playbook_dir | quote) ~ ' remote get-url origin 2>/dev/null || true')
+     | regex_replace('^git@github[.]com:', 'https://github.com/')
+     | regex_replace('^ssh://git@github[.]com/', 'https://github.com/') }}
+preview_notice_branch: main
+
+# How often it fetches.
+preview_notice_interval: 10min
+
+# With the broker (agent-runner's approvals): the command that asks it for
+# preview.apply.plan of the new commit, `{sha}` replaced by it. It runs as
+# preview-notice, once per commit, before the notice, which says whether it
+# worked. The broker's policy names this user `preview-notice` among those who
+# may ask. Empty: no request, the notice only. Example:
+#
+#   preview_notice_plan_request: [runner, approve, request, preview.apply.plan, --sha, "{sha}"]
+preview_notice_plan_request: []
+
+# Extra groups of the notice service: the group of the broker's socket, if
+# its command needs one.
+preview_notice_groups: []
+
+# The notice goes to ntfy: by default the topic of the CI hosts' warnings.
+# Empty: the journal only.
+preview_notice_ntfy_url: "{{ ci_host_ntfy_url }}"
+preview_notice_ntfy_topic: "{{ ci_host_ntfy_topic }}"
+
+# ---------------------------------------------------------------------------
 # GitHub Actions runner (optional, off by default)
 #
 # Self-hosted runners for your PRIVATE repositories, so their jobs run here
