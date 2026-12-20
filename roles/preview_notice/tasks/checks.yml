@@ -1,0 +1,25 @@
+---
+# The settings preview-notice needs, before anything changes on the host.
+# Also run by tests/preview_notice_settings.yml.
+
+- name: Check the notice settings
+  ansible.builtin.assert:
+    that:
+      # HTTPS with no credential in it: the repository is public.
+      - preview_notice_repo_url is match('^https://[^/@ ]+/[^@ ]+$')
+      - preview_notice_branch is match('^[A-Za-z0-9][A-Za-z0-9._/-]*$')
+      - "'..' not in preview_notice_branch"
+      - preview_notice_plan_request is sequence
+      - preview_notice_plan_request is not string
+      - preview_notice_plan_request | select('string') | list | length == preview_notice_plan_request | length
+      - preview_notice_plan_request | length == 0 or '{sha}' in (preview_notice_plan_request | join(' '))
+      - preview_notice_groups is sequence
+      - preview_notice_groups is not string
+      - preview_notice_groups | select('match', '^[a-z_][a-z0-9_-]*$') | list | length == preview_notice_groups | length
+      - preview_notice_interval is match('^[0-9]+(s|min|h)$')
+    fail_msg: >-
+      preview_notice_repo_url must be an https:// URL with no credential
+      (empty: this clone's origin was not found), preview_notice_plan_request a
+      list with {sha} in it, preview_notice_groups a list of group names and
+      preview_notice_interval like 10min (README, Pending changes notice).
+    quiet: true

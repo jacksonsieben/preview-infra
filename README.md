@@ -251,7 +251,7 @@ One file per group of `inventory/hosts.yml`, at the top of the repository:
 | File | Settings |
 |---|---|
 | `all.yml` (required) | `local_schema`, `domain`, the preview zones, anything shared |
-| `preview.yml` | the preview host: `coolify_*`, `github_runner*` |
+| `preview.yml` | the preview host: `coolify_*`, `github_runner*`, `preview_notice_*` |
 | `ci.yml` | ci-1: `ci_host_*`, `ci_previews_*` |
 | `web.yml` | web-1: `web_host_*`, `rahvo_backup_*` |
 | `ci_2.yml` | ci-2: `ci_2_*` |
@@ -965,6 +965,54 @@ every zone are covered. With [Previews on ci-1](#previews-on-ci-1) it runs on
 `ci-1` too, where those previews are built. A preview's volume (`<volume>-pr-<n>`) is deleted by
 Coolify itself when the PR closes; `docker volume ls --filter name=-pr-`
 lists those still there.
+
+## Pending changes notice
+
+A merge here changes nothing on the preview host until the playbook runs
+there. The `preview_notice` role tells you when that is due: every
+`preview_notice_interval` (10 min), `preview-notice.timer` fetches `main` and,
+once per commit of `main` with something to apply, posts to ntfy
+(`preview_notice_ntfy_topic`, by default `ci_host_ntfy_topic`):
+
+- how many commits of `main` this host has not applied, and the SHA;
+- the areas they touch (a role's name, `site.yml`, `group_vars`...), and a
+  link to the comparison on GitHub;
+- whether `local_schema_required` changed (a migration, high priority): the
+  [configuration pull request](#a-pull-request-that-needs-a-setting) must be
+  merged before the playbook runs.
+
+It stays silent when the new commits only touch `README.md`, `LICENSE`,
+`AGENTS.md`, `local.example.yml`, `tests/` or `.github/`, and alerts once,
+with no request, when `main`'s history was rewritten (a force-push). The
+pending changes start at the commit the last run of the playbook came from,
+which the run writes to `/var/lib/preview-infra/applied` at its end; until
+then, at the first commit the notice saw.
+
+**Nothing from the repository runs.** The timer's service runs as its own
+system user, `preview-notice`, with no shell, no sudo and no capability. It
+fetches `main` over HTTPS with no credential (`preview_notice_repo_url`, by
+default this clone's `origin`) into a bare repository in
+`/var/lib/preview-notice`: no checkout, no hook, no protocol but HTTPS. It only
+reads the history: the files changed, the commit count and the
+`local_schema_required` line, as text.
+
+**With the broker** (agent-runner's passkey approvals): set
+`preview_notice_plan_request` to the command that asks it for
+`preview.apply.plan`, with `{sha}` where the commit goes, and
+`preview_notice_groups` to the group of its socket, if it needs one. The
+notice then makes that request once per commit, before it posts, and says
+whether it worked; a failed request is retried on the next run, without a
+second notice. The broker's policy knows this user as `preview-notice`.
+
+```yaml
+preview_notice_plan_request: [<request command>, preview.apply.plan, --sha, "{sha}"]
+preview_notice_groups: [<broker socket group>]
+```
+
+Check it with `systemctl list-timers preview-notice.timer` and
+`journalctl -u preview-notice`; run it now with
+`sudo systemctl start preview-notice`. `preview_notice_enabled: false` takes
+it down.
 
 ## GitHub Actions runner (optional)
 
@@ -2297,7 +2345,7 @@ site.yml                         playbook: coolify, tailscale_dashboard, cloudfl
                                  github_runner, ci_previews (coolify.yml); then ci_host, github_runner and ci_previews on the
                                  remote host; then ci_host, coolify_server and web_host on the web host (web); then ci_host and
                                  github_runner on the second CI host (ci_2); then rahvo_backup on web-1 (web), only while
-                                 rahvo_backup_enabled is true
+                                 rahvo_backup_enabled is true; preview_notice last on the preview host
 inventory/hosts.yml              which machine is the preview host, the remote host (ci), the web host (web) and the
                                  second CI host (ci_2)
 group_vars/all/defaults.yml      every setting and its default
@@ -2327,6 +2375,8 @@ roles/ci_previews/               PR previews on the remote host: networks, its o
 roles/coolify_server/            a remote server of Coolify: its root login from the preview host (ci-1, web-1); and, from the
                                  preview host (coolify.yml), its build limit, proxy on loopback, Sentinel off, image apps only
 roles/web_host/                  the web host's own tunnel, Cloudflare Access and DNS for web_host_hostnames, cloudflared
+roles/preview_notice/            the notice of commits of main not applied yet: a timer as its own user, git fetch over
+                                 HTTPS, ntfy, the broker's plan request (files/preview-notice)
 roles/rahvo_backup/              Rahvo's Postgres on web-1: nightly dump encrypted with age, local retention, pluggable
                                  off-site copy, weekly restore test, ntfy on failure (files/rahvo-backup)
 tests/local_config.py            the local configuration's download (a stand-in for gh), checks and split, and how site.yml reads it
@@ -2351,5 +2401,8 @@ tests/proxy_dns01.yml            Traefik's certificates through DNS-01 in Coolif
 tests/rahvo_backup.py            rahvo-backup's dumps, retention, off-site hook, restore test and ntfy warning, against stand-ins
                                  for docker and age
 tests/rahvo_backup_settings.yml  offline check of rahvo_backup's settings checks, files and units, and of its play in site.yml
+tests/preview_notice.py          preview-notice's notices, silences, rewrite alert, retries and plan requests, against a local
+                                 git repository, a stand-in for ntfy and one for the broker; no checkout, no hook
+tests/preview_notice_settings.yml offline check of preview_notice's settings checks, settings file, unit, timer and place in site.yml
 .github/workflows/checks.yml     the syntax check and the tests above, on every pull request
 ```

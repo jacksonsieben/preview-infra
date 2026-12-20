@@ -1,0 +1,23 @@
+---
+# One wrong setting of tests/preview_notice_settings.yml: the checks must
+# fail on it.
+- name: "Check {{ case.why }}"
+  block:
+    - name: "Run the checks on {{ case.why }}"
+      ansible.builtin.include_role:
+        name: preview_notice
+        tasks_from: checks
+      vars:
+        preview_notice_repo_url: "{{ case.set.preview_notice_repo_url | default(good.preview_notice_repo_url) }}"
+        preview_notice_branch: "{{ case.set.preview_notice_branch | default('main') }}"
+        preview_notice_plan_request: "{{ case.set.preview_notice_plan_request | default(good.preview_notice_plan_request) }}"
+        preview_notice_groups: "{{ case.set.preview_notice_groups | default(good.preview_notice_groups) }}"
+        preview_notice_interval: "{{ case.set.preview_notice_interval | default('10min') }}"
+
+    - name: "Remember that {{ case.why }} passed"
+      ansible.builtin.set_fact:
+        preview_notice_checks_passed: "{{ preview_notice_checks_passed | default([]) + [case.why] }}"
+  rescue:
+    - name: "Report that {{ case.why }} stops the run"
+      ansible.builtin.debug:
+        msg: "ok: {{ case.why }} stops the run"
