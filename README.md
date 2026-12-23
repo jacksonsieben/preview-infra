@@ -745,7 +745,9 @@ Traefik file of the previews on `ci-1`, `ansible-playbook
 tests/ci_previews_coolify.yml` that their Coolify settings go to `ci-1`'s
 server, and `python3 tests/preview_limit.py` which previews `preview-limit`
 stops. `python3 tests/preview_bots.py` checks which previews `preview-bots`
-stops, against stand-ins for Coolify and GitHub. `ansible-playbook tests/proxy_dns01.yml` checks Traefik's DNS-01
+stops, against stand-ins for Coolify and GitHub. `python3
+tests/preview_apply.py` checks that `preview-apply` applies nothing without a
+plan and a run of the same commit. `ansible-playbook tests/proxy_dns01.yml` checks Traefik's DNS-01
 settings against a stand-in for `docker`, and `ansible-playbook
 tests/proxy_dns01_check.yml --check` that check mode reads the compose file
 and calls nothing. The *Checks* workflow
@@ -1013,6 +1015,133 @@ Check it with `systemctl list-timers preview-notice.timer` and
 `journalctl -u preview-notice`; run it now with
 `sudo systemctl start preview-notice`. `preview_notice_enabled: false` takes
 it down.
+
+## Apply from your phone
+
+`preview-apply/preview-apply` applies a commit of `main` to the preview host in
+two steps you approve one by one, with no SSH: the approvals broker
+(agent-runner) runs it as root after your passkey. By hand it works the same:
+
+```bash
+sudo preview-apply plan <sha>          # --check --diff; prints the plan's hash
+sudo preview-apply run <sha> <plan>    # applies that plan
+sudo preview-apply clear               # after a failed run
+```
+
+**`plan`** clones `main` again over HTTPS into a folder of root's and checks the
+commit out. It refuses, before Ansible starts, a commit that is not on `main`,
+one that is not ahead of the last applied (`/var/lib/preview-infra/applied`),
+and one that needs another `local_schema`. Then it runs
+`ansible-playbook site.yml --check --diff --limit preview` and answers with the
+plan's hash and flags. **The check already runs code of the repository as
+root** (reads with `check_mode: false`, lookups), which is why it has an
+approval of its own.
+
+**`run`** takes only the last plan, once: the same commit, hash and
+`local.yml`, less than 2 hours old, with nothing else applied since. A commit
+is recorded as applied only when the playbook ends well.
+
+| Flag | Meaning |
+|---|---|
+| `toca-sshd` | sshd, its files or root's keys: **`run` refuses it** |
+| `toca-rede` | ufw, nftables, cloudflared, the tunnel or Tailscale: **`run` refuses it** |
+| `migracao` | `local_schema_required` changed |
+
+The first two could cut your own access: apply those by hand
+([Step 3](#step-3--run-the-playbook)), near the machine. They come from the
+commit (the files it changes, and changed lines with the 3 around them, comments
+left out) and from what the check would change. A commit for `ci-1`'s sshd gets
+the flag too, although this only applies the preview host: `ci-1` needs a run by
+hand anyway.
+
+**`changed=0` does not mean safe.** The check does not see Coolify's
+applications and their variables, writes to the Cloudflare API, or commands
+only a real run makes. Every plan says so.
+
+**A failure stops everything.** `/var/lib/preview-apply/HALTED` is written before
+the playbook starts and removed only after it succeeds, so a failed task, a kill
+or a reboot halfway all leave it there: no plan and no run until `clear`, and no
+retry. Handlers already notified did not run by then (Ansible's default), so a
+service may still have its old settings; the notice says so and names the task.
+A failed *check* applied nothing, so it halts nothing: there is just no plan.
+
+**To go back**, merge a revert and approve it the same way. There is no
+automatic rollback: applying the previous version doesn't remove what it doesn't
+know about (new files, DNS records, routes, Access applications).
+
+**What leaves the machine** (ntfy, the broker's answer, which agents can read)
+is task names, counts, flags and the reason of a refusal. The diff may hold
+secrets: it stays in `/var/lib/preview-apply/logs`, root only.
+
+### Set it up
+
+Once, on the preview host, from an up-to-date clone. The playbook never installs
+or updates `preview-apply`: what decides whether a commit may be applied must
+not come from that commit. A plan tells you when its commit has another version;
+repeat step 1 then.
+
+1. **The script:**
+
+   ```bash
+   sudo install -m 0755 preview-apply/preview-apply /usr/local/sbin/preview-apply
+   ```
+
+2. **The repository it trusts**, over HTTPS with no credential. ntfy uses the
+   topic of the [notice](#pending-changes-notice), or `ntfy_url` here:
+
+   ```bash
+   echo '{"repo_url": "https://github.com/<owner>/preview-infra.git"}' |
+     sudo install -D -m 0644 /dev/stdin /etc/preview-infra/apply.json
+   ```
+
+3. **Your settings**, in one file of root's: root has no `gh` login to download
+   the [configuration repository](#local-configuration). This joins the copy
+   the last run by hand downloaded. Repeat it when the configuration changes (a
+   plan stops if `local_schema` is behind), and keep a copy in 1Password:
+
+   ```bash
+   grep -hvx -- '---' ~/.cache/preview-infra/config/*.yml |
+     sudo install -m 0600 /dev/stdin /etc/preview-infra/local.yml
+   ```
+
+4. **The 1Password token**, encrypted for this machine: `sudo agent-broker
+   op-token set`. systemd hands it to `preview-apply.service`, which gives it to
+   the `ansible-playbook` process alone, while it runs.
+
+5. **The collections, for root:**
+
+   ```bash
+   sudo ansible-galaxy collection install -r requirements.yml
+   ```
+
+6. **The broker's actions**, as links to the script, and their policy
+   (`sudoedit /etc/agent-broker/policy.yml`):
+
+   ```bash
+   sudo ln -s /usr/local/sbin/preview-apply /usr/local/libexec/agent-broker/actions/preview.apply.plan
+   sudo ln -s /usr/local/sbin/preview-apply /usr/local/libexec/agent-broker/actions/preview.apply.run
+   ```
+
+   ```yaml
+   preview.apply.plan:
+     who: [chief, preview-notice]
+     approval: passkey+codigo
+     params: {sha: texto}
+     target: preview-infra
+     summary: Conferir um commit do preview-infra (--check como root)
+     timeout: 45m
+   preview.apply.run:
+     who: [chief]
+     approval: passkey+codigo
+     params: {sha: texto, plan: texto}
+     target: preview-infra
+     summary: Aplicar um plano do preview-infra
+     timeout: 2h
+   ```
+
+The first time, compare the plan's log with a `--check --diff` of your own
+before you approve the run. Each plan and run is a systemd service, so a lost
+connection doesn't stop it: `journalctl -u preview-apply`.
 
 ## GitHub Actions runner (optional)
 
@@ -2377,6 +2506,8 @@ roles/coolify_server/            a remote server of Coolify: its root login from
 roles/web_host/                  the web host's own tunnel, Cloudflare Access and DNS for web_host_hostnames, cloudflared
 roles/preview_notice/            the notice of commits of main not applied yet: a timer as its own user, git fetch over
                                  HTTPS, ntfy, the broker's plan request (files/preview-notice)
+preview-apply/preview-apply      plan, run and clear: applies a commit of main in two approved steps, by hand or through the
+                                 broker; installed by hand, never by the playbook
 roles/rahvo_backup/              Rahvo's Postgres on web-1: nightly dump encrypted with age, local retention, pluggable
                                  off-site copy, weekly restore test, ntfy on failure (files/rahvo-backup)
 tests/local_config.py            the local configuration's download (a stand-in for gh), checks and split, and how site.yml reads it
@@ -2403,6 +2534,8 @@ tests/rahvo_backup.py            rahvo-backup's dumps, retention, off-site hook,
 tests/rahvo_backup_settings.yml  offline check of rahvo_backup's settings checks, files and units, and of its play in site.yml
 tests/preview_notice.py          preview-notice's notices, silences, rewrite alert, retries and plan requests, against a local
                                  git repository, a stand-in for ntfy and one for the broker; no checkout, no hook
+tests/preview_apply.py           preview-apply's refusals, flags, failures and lock, against a local git repository and stand-ins
+                                 for ansible-playbook, systemd-run and ntfy; and its reading of the real Ansible's output
 tests/preview_notice_settings.yml offline check of preview_notice's settings checks, settings file, unit, timer and place in site.yml
 .github/workflows/checks.yml     the syntax check and the tests above, on every pull request
 ```

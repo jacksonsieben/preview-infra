@@ -81,3 +81,5 @@ jobs:
         run: python3 tests/preview_notice.py
       - name: Pending changes notice settings
         run: ansible-playbook tests/preview_notice_settings.yml
+      - name: Apply in two approved steps
+        run: python3 tests/preview_apply.py
