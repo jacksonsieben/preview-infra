@@ -1,0 +1,669 @@
+#!/usr/bin/python3 -I
+"""Apply a commit of main to the preview host, in two approved steps.
+
+    sudo preview-apply plan <sha>          check it (--check --diff), save a plan
+    sudo preview-apply run <sha> <plan>    apply that plan (<plan>: its hash)
+    sudo preview-apply clear               after a failed run: allow plans and runs again
+
+The approvals broker (agent-runner) runs the same `plan` and `run`, as its
+actions preview.apply.plan and preview.apply.run: links to this file, which
+then reads the approved request on stdin and answers with JSON.
+
+Installed by hand, never by the playbook (README, Apply from your phone): what
+decides whether a commit may be applied must not come from that commit.
+
+Every plan and run is a systemd service of its own (preview-apply.service), so
+a lost connection doesn't interrupt it, and holds one lock. Each one clones
+main again over HTTPS into root's folder, with no hook.
+
+  plan  refuses a commit that is not on main, or not ahead of the last one
+        applied, or that needs another version of the local settings, before
+        Ansible starts. The check already runs code of the repository as root:
+        approve it as such.
+  run   refuses anything but the last plan: the same commit, hash and
+        local.yml, less than 2 hours old, never used. Refuses a plan that
+        touches sshd, the firewall or the tunnel: apply those by hand, near the
+        machine. HALTED is written before Ansible starts and removed only after
+        it succeeds, so a failure, a kill or a reboot all stop here until
+        `clear`. No retry and no rollback.
+
+What leaves this machine (ntfy, the broker's answer) is the names of tasks,
+counts and flags. The diff may have secrets: it stays in LOGS, root's.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import traceback
+import urllib.request
+
+# --- where things are. The tests replace these; nothing in the environment does.
+
+SCRIPT = os.path.realpath(__file__)
+SELF = [SCRIPT]
+OWNER = 0
+CONFIG = "/etc/preview-infra/apply.json"         # {"repo_url": "https://...", "branch"?, "ntfy_url"?}
+LOCAL = "/etc/preview-infra/local.yml"           # the local settings: root, 0600
+NOTICE_CONFIG = "/etc/preview-notice/config.json"  # ntfy_url, when CONFIG has none
+APPLIED = "/var/lib/preview-infra/applied"       # written by the playbook too; preview-notice reads it
+STATE = "/var/lib/preview-apply"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+ANSIBLE = "ansible-playbook"
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+HOME = "/root"
+PROTOCOL = "https"                               # the only one git may use
+
+UNIT = "preview-apply"
+OP_TOKEN = "agent-broker.op-token"               # set with `sudo agent-broker op-token set`
+PLAN_MAX_AGE = 2 * 3600
+TIMEOUT = {"plan": 30 * 60, "run": 100 * 60}
+KEEP_LOGS = 40
+
+SCHEMA_FILE = "group_vars/all/defaults.yml"
+LINK = "group_vars/all/local.yml"
+SHA = re.compile(r"[0-9a-f]{40}")
+HASH = re.compile(r"[0-9a-f]{64}")
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+BROKER_ACTIONS = {"preview.apply.plan": ("plan", ["sha"]), "preview.apply.run": ("run", ["sha", "plan"])}
+
+# --- what may cut the operator's own access. A false match costs a run by hand; a miss may cost the machine.
+
+SENSITIVE = {
+    "toca-sshd": re.compile(
+        r"\bsshd|/etc/ssh\b|/\.ssh\b|authorized_keys|PermitRootLogin|PasswordAuthentication|\bhost_access\.yml", re.I),
+    "toca-rede": re.compile(
+        r"(?<![a-z])ufw(?![a-z])|firewall|nftables|\bnft\b|\.nft\b|iptables|netplan|networkmanager|systemd-networkd"
+        r"|cloudflared|(?<![a-z])tunnel|cfd_tunnel|tailscale", re.I),
+}
+# Files the playbook doesn't apply.
+UNAPPLIED = {"README.md", "LICENSE", "AGENTS.md", "local.example.yml", ".gitignore", ".gitattributes"}
+UNAPPLIED_DIRS = ("tests/", ".github/", "preview-apply/")
+
+UNSEEN = [
+    "Coolify's applications and their environment variables",
+    "writes to the Cloudflare API (DNS, tunnel routes, Access)",
+    "commands and API calls that only a real run makes",
+]
+HANDLERS = ("Handlers already notified did not run (Ansible's default): what they restart or reload may still "
+            "have the old settings.")
+
+
+class Refused(Exception):
+    """Nothing was applied, and why. The text leaves the machine: no secrets, no output of Ansible."""
+
+
+# --- files
+
+def state(*parts):
+    return os.path.join(STATE, *parts)
+
+
+def read_trusted(path, private=False):
+    """A plain file of root's that nobody else can write (or, private, read)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise Refused(f"can't read {path}: {error.strerror}") from error
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != OWNER or info.st_mode & (0o077 if private else 0o022):
+            raise Refused(f"{path} must be a plain file of root's, mode {'0600' if private else '0644 or stricter'}")
+        return handle.read()
+
+
+def write(path, text, mode=0o600):
+    """Replaces the file in one step, on disk before this returns."""
+    part = f"{path}.part"
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    os.replace(part, path)
+    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def load_config():
+    try:
+        config = json.loads(read_trusted(CONFIG))
+    except FileNotFoundError:
+        raise Refused(f"{CONFIG} is missing (README, Apply from your phone)") from None
+    except ValueError:
+        raise Refused(f"{CONFIG} is not valid JSON") from None
+    url, branch = str(config.get("repo_url", "")), str(config.get("branch", "main"))
+    if not re.fullmatch(re.escape(PROTOCOL) + r"://[^@\s]+", url):
+        raise Refused(f"repo_url in {CONFIG} must be a {PROTOCOL}:// URL with no credential")
+    if not BRANCH.fullmatch(branch) or ".." in branch:
+        raise Refused(f"branch in {CONFIG} is not a branch name")
+    return url, branch
+
+
+def local_settings():
+    """The bytes of local.yml."""
+    try:
+        return read_trusted(LOCAL, private=True)
+    except FileNotFoundError:
+        raise Refused(f"{LOCAL} is missing (README, Apply from your phone)") from None
+
+
+def applied():
+    try:
+        sha = read_trusted(APPLIED).decode("ascii", "replace").strip()
+    except FileNotFoundError:
+        raise Refused(f"no applied commit in {APPLIED}: run the playbook by hand once") from None
+    if not SHA.fullmatch(sha):
+        raise Refused(f"{APPLIED} has no commit in it: run the playbook by hand once")
+    return sha
+
+
+def check_halted():
+    if os.path.lexists(state("HALTED")):
+        raise Refused("halted by a run that did not finish. Look at the host, then: sudo preview-apply clear")
+
+
+# --- the clone
+
+def git(*args, check=True):
+    """git in the clone: no hook, no credential, no configuration but this, one protocol."""
+    env = {"PATH": PATH, "HOME": "/nonexistent", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ASKPASS": "/bin/false",
+           "SSH_ASKPASS": "/bin/false"}
+    options = ["core.hooksPath=" + os.devnull, "credential.helper=", "protocol.allow=never",
+               f"protocol.{PROTOCOL}.allow=always", "core.fsmonitor=false", "transfer.fsckObjects=true"]
+    done = subprocess.run(["git", "-C", state("clone"), *(a for o in options for a in ("-c", o)), *args],
+                          capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=600)
+    if check and done.returncode:
+        error = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise Refused(f"git {args[0]} failed: {clean(error[-1]) if error else done.returncode}")
+    return done
+
+
+def is_ancestor(older, newer):
+    return git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def clone(sha, base):
+    """main, cloned again, with `sha` checked out: only if main has it, and it is not behind `base`."""
+    url, branch = load_config()
+    if os.path.lexists(state("clone")):
+        shutil.rmtree(state("clone"))
+    os.mkdir(state("clone"), 0o700)
+    git("init", "--quiet", "--template=")
+    git("remote", "add", "origin", url)             # preview_notice_repo_url reads it
+    main = "refs/remotes/origin/main"
+    git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", f"+refs/heads/{branch}:{main}")
+    # What main itself has been: not a commit from inside a branch merged into it, which main never was.
+    if sha not in git("rev-list", "--first-parent", main).stdout.decode().split():
+        raise Refused(f"{sha[:12]} is not on {branch}")
+    if git("cat-file", "-e", f"{base}^{{commit}}", check=False).returncode or not is_ancestor(base, sha):
+        raise Refused(f"{sha[:12]} is not a fast-forward of the last applied commit, {base[:12]}")
+    git("checkout", "--quiet", "--detach", sha)
+
+
+def schema(sha):
+    """local_schema_required at that commit, read as text."""
+    found = re.findall(r"^local_schema_required:[ \t]*(\d+)[ \t]*(?:#.*)?$",
+                       git("show", f"{sha}:{SCHEMA_FILE}", check=False).stdout.decode("utf-8", "replace"), re.M)
+    return int(found[0]) if len(found) == 1 else None
+
+
+def check_schema(sha, local):
+    needed = schema(sha)
+    found = re.findall(r"^local_schema:[ \t]*(\d+)[ \t]*(?:#.*)?\r?$", local.decode("utf-8", "replace"), re.M)
+    if needed is None:
+        raise Refused(f"{sha[:12]} has no local_schema_required in {SCHEMA_FILE}")
+    if len(found) != 1:
+        raise Refused(f"{LOCAL} must have one local_schema line: this commit needs {needed}")
+    if int(found[0]) != needed:
+        raise Refused(f"local_schema is {found[0]} in {LOCAL} and this commit needs {needed}: update that file first")
+
+
+def other_version():
+    """Does the commit have another preview-apply than this one?"""
+    try:
+        with open(state("clone", "preview-apply/preview-apply"), "rb") as new, open(SCRIPT, "rb") as own:
+            return new.read() != own.read()
+    except OSError:
+        return False
+
+
+def link_local():
+    """local.yml in the clone's group_vars/all: there it wins over defaults.yml."""
+    link = state("clone", LINK)
+    if os.path.lexists(link):
+        raise Refused(f"the commit has a {LINK} of its own")
+    os.symlink(LOCAL, link)
+
+
+# --- flags
+
+def effective(line):
+    """A line of a diff that is not a comment: a comment changes nothing."""
+    return not line[1:].lstrip().startswith("#")
+
+
+def matches(text):
+    return {flag for flag, pattern in SENSITIVE.items() if pattern.search(text)}
+
+
+def commit_flags(base, sha):
+    """What the commits from base to sha touch: paths, and changed lines with the 3 around them."""
+    found = set()
+    names = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, sha).stdout
+    changed = [os.fsdecode(name) for name in names.split(b"\0") if name]
+    for path in changed:
+        if path in UNAPPLIED or path.startswith(UNAPPLIED_DIRS):
+            continue
+        diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "-U3", base, sha,
+                   "--", f":(literal){path}").stdout.decode("utf-8", "replace")
+        body = diff.split("\n@@", 1)[1] if "\n@@" in diff else ""
+        found |= matches("\n".join([path, *(line for line in body.split("\n") if effective(line))]))
+    if schema(base) != schema(sha):
+        found.add("migracao")
+    return found, changed
+
+
+# --- Ansible
+
+def clean(text, limit=120):
+    text = "".join(c if c.isprintable() else " " for c in text).strip()
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def read_output(text):
+    """The tasks in the output of ansible-playbook (default callback, no colour)."""
+    changed, failed, skipped, flags = [], [], 0, set()
+    name, lines, state_of = None, [], set()
+
+    def close():
+        nonlocal skipped
+        if name is None:
+            return
+        if "changed" in state_of:
+            changed.append(name)
+            flags.update(matches("\n".join([name, *(x for x in lines if x[:1] in ("+", "-") and effective(x))])))
+        elif "skipping" in state_of:
+            skipped += 1
+
+    for line in text.split("\n"):
+        header = re.fullmatch(r"(?:TASK|RUNNING HANDLER) \[(.*?)\](?: \[CHECK MODE\])? \*+", line)
+        if header or re.match(r"PLAY( RECAP)? (\[|\*)", line):
+            close()
+            name, lines, state_of = clean(header[1]) if header else None, [], set()
+            continue
+        lines.append(line)
+        result = re.match(r"(changed|skipping|fatal|failed): \[", line)
+        if result:
+            state_of.add(result[1])
+            if result[1] in ("fatal", "failed") and name is not None:
+                failed.append(name)
+        elif line.strip() == "...ignoring":
+            failed = [task for task in failed if task != name]
+    close()
+    return {"changed": changed, "failed": failed[-1] if failed else None, "skipped": skipped, "flags": flags,
+            "complete": bool(re.search(r"^PLAY RECAP \*", text, re.M))}
+
+
+def op_token():
+    """The service account's token, from this unit's credentials. None: `op` is on its own."""
+    folder = os.environ.get("CREDENTIALS_DIRECTORY")
+    try:
+        with open(os.path.join(folder, OP_TOKEN), encoding="ascii") as handle:
+            return handle.read().strip() or None
+    except (TypeError, FileNotFoundError):
+        return None
+
+
+def ansible(kind, sha):
+    """Runs the playbook on the preview host alone: (exit code, its output read, its log)."""
+    command = [ANSIBLE, "site.yml", "--diff", "--limit", "preview", "-e", json.dumps({"local_config": LOCAL})]
+    if kind == "plan":
+        command.append("--check")
+    # Built here, never inherited. The token goes to this process alone. The output is the one read_output() reads,
+    # whatever ansible.cfg says, with no task's arguments in its title: titles leave this machine.
+    env = {"PATH": PATH, "HOME": HOME, "USER": "root", "LOGNAME": "root", "LANG": "C.UTF-8",
+           "ANSIBLE_NOCOLOR": "1", "ANSIBLE_NOCOWS": "1", "ANSIBLE_DISPLAY_ARGS_TO_STDOUT": "0", "ANSIBLE_STDOUT_CALLBACK": "default",
+           "ANSIBLE_CALLBACK_RESULT_FORMAT": "json", "ANSIBLE_CHECK_MODE_MARKERS": "0",
+           "ANSIBLE_DISPLAY_FAILED_STDERR": "0", "ANSIBLE_DISPLAY_OK_HOSTS": "1", "ANSIBLE_DISPLAY_SKIPPED_HOSTS": "1"}
+    token = op_token()
+    if token:
+        env["OP_SERVICE_ACCOUNT_TOKEN"] = token
+    log = state("logs", f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{kind}-{sha[:12]}-{secrets.token_hex(3)}.log")
+    with open(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600), "wb") as out:
+        process = subprocess.Popen(command, cwd=state("clone"), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = process.wait(TIMEOUT[kind])
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(20)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            code = 124
+    with open(log, encoding="utf-8", errors="replace") as handle:
+        return code, read_output(handle.read()), log
+
+
+def where(code, output):
+    if code == 124:
+        return f"timed out, at: {output['failed'] or 'see the log'}"
+    return f"failed at: {output['failed'] or 'no task (see the log)'}"
+
+
+# --- ntfy
+
+def notify(title, lines, priority="default", tags=""):
+    message = "\n".join(lines)
+    print(f"{title}\n{message}", flush=True)
+    url = ""
+    for path in (CONFIG, NOTICE_CONFIG):
+        try:
+            url = url or str(json.loads(read_trusted(path)).get("ntfy_url") or "")
+        except (OSError, ValueError, AttributeError, Refused):
+            pass
+    if not url.startswith(("https://", "http://")):
+        return
+    request = urllib.request.Request(url, data=message.encode(), method="POST",
+                                     headers={"Title": title, "Priority": priority, "Tags": tags})
+    try:
+        with urllib.request.urlopen(request, timeout=20):
+            pass
+    except (OSError, ValueError) as error:      # a notice that fails changes nothing else
+        print(f"ntfy failed: {type(error).__name__}", file=sys.stderr, flush=True)
+
+
+def names(tasks, limit=25):
+    more = [f"- and {len(tasks) - limit} more"] if len(tasks) > limit else []
+    return [f"- {task}" for task in tasks[:limit]] + more
+
+
+# --- plan and run, inside the service, with the lock
+
+def plan(sha):
+    check_halted()
+    remove(state("plan.json"))                  # one plan at a time: the last one asked for
+    local, base = local_settings(), applied()
+    clone(sha, base)
+    check_schema(sha, local)
+    flags, changed_files = commit_flags(base, sha)
+    link_local()
+    code, output, log = ansible("plan", sha)
+    if code or not output["complete"]:
+        raise Refused(f"the check {where(code, output)}. No plan was made, and nothing is halted. Log: {log}")
+    if local_settings() != local:
+        raise Refused(f"{LOCAL} changed during the check: ask for the plan again")
+    flags |= output["flags"]
+
+    notes = []
+    if other_version():
+        notes.append("This commit has another version of preview-apply: install it by hand.")
+    if "requirements.yml" in changed_files:
+        notes.append("requirements.yml changed: install the collections by hand before the run.")
+    try:
+        if read_trusted(state("local.sha256")).decode().strip() != sha256(local):
+            notes.append("local.yml changed since the last run: the check may not show all it does.")
+    except FileNotFoundError:
+        pass
+
+    with open(log, "rb") as handle:
+        log_hash = sha256(handle.read())
+    saved = {"v": 1, "sha": sha, "base": base, "local": sha256(local), "log": log, "log_sha256": log_hash,
+             "flags": sorted(flags), "changed": output["changed"], "created": int(time.time())}
+    digest = sha256(canonical(saved))
+    write(state("plan.json"), json.dumps(saved, indent=1))
+    refused = sorted(flags & set(SENSITIVE))
+    count = len(output["changed"])
+    notify(f"preview-apply: plan of {sha[:12]}, {count} task{'s' if count != 1 else ''} would change",
+           [*names(output["changed"]),
+            f"Flags: {', '.join(sorted(flags)) or 'none'}.",
+            *([f"`run` refuses it ({', '.join(refused)}): apply it by hand, near the machine."] if refused else []),
+            f"The check does not see: {'; '.join(UNSEEN)} ({output['skipped']} tasks skipped).", *notes],
+           priority="high" if flags else "default", tags="mag")
+    return {"plan": digest, "flags": sorted(flags), "count": count, "changed": output["changed"][:100],
+            "unseen": UNSEEN, "skipped": output["skipped"], "notes": notes, "runnable": not refused,
+            "expires": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(saved["created"] + PLAN_MAX_AGE))}
+
+
+def load_plan(sha, digest):
+    """The saved plan, if it is the one approved and nothing it was made from has changed."""
+    try:
+        saved = json.loads(read_trusted(state("plan.json"), private=True))
+    except (FileNotFoundError, ValueError):
+        raise Refused("there is no plan: ask for one") from None
+    if saved.get("sha") != sha:
+        raise Refused(f"the last plan is of another commit, not of {sha[:12]}")
+    if sha256(canonical(saved)) != digest:
+        raise Refused("the plan's hash is not the approved one")
+    if not 0 <= time.time() - saved["created"] <= PLAN_MAX_AGE:
+        raise Refused("the plan is more than 2 hours old: ask for another")
+    try:
+        if sha256(read_trusted(saved["log"], private=True)) != saved["log_sha256"]:
+            raise Refused("the plan's log changed since the check")
+    except FileNotFoundError:
+        raise Refused("the plan's log is gone: ask for another plan") from None
+    if saved["base"] != applied():
+        raise Refused("another commit was applied since the plan: ask for another")
+    refused = sorted(set(saved["flags"]) & set(SENSITIVE))
+    if refused:
+        raise Refused(f"it touches {', '.join(refused)}: apply it by hand, near the machine")
+    return saved
+
+
+def run(sha, digest):
+    check_halted()
+    saved = load_plan(sha, digest)
+    clone(sha, saved["base"])                   # main again: it may have been rewritten since the plan
+    local = local_settings()
+    if sha256(local) != saved["local"]:
+        raise Refused(f"{LOCAL} changed since the plan: ask for another")
+    check_schema(sha, local)
+    link_local()
+
+    # From here on, only a success leaves this host free to run again.
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    write(state("HALTED"), f"The run of {sha}, started at {started}, did not finish: it was interrupted.\n{HANDLERS}\n")
+    remove(state("plan.json"))
+    code, output, log = ansible("run", sha)
+    if code or not output["complete"]:
+        reason = where(code, output)
+        write(state("HALTED"), f"The run of {sha}, started at {started}, {reason}\n{HANDLERS}\nLog: {log}\n")
+        notify(f"preview-apply: run of {sha[:12]} FAILED",
+               [reason[0].upper() + reason[1:], HANDLERS,
+                "No retry and no rollback. Nothing runs until, on the host: sudo preview-apply clear", f"Log: {log}"],
+               priority="urgent", tags="rotating_light")
+        return {"ok": False, "error": f"the run {reason}", "halted": True, "log": log}
+    os.makedirs(os.path.dirname(APPLIED), mode=0o755, exist_ok=True)
+    write(APPLIED, sha + "\n", 0o644)
+    write(state("local.sha256"), sha256(local) + "\n")
+    remove(state("HALTED"))
+    count = len(output["changed"])
+    notify(f"preview-apply: {sha[:12]} applied, {count} task{'s' if count != 1 else ''} changed",
+           names(output["changed"]) or ["Nothing changed."], tags="white_check_mark")
+    return {"count": count, "changed": output["changed"][:100]}
+
+
+def lock():
+    """Held until this process ends. None: another one has it."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    info = os.lstat(STATE)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != OWNER or info.st_mode & 0o077:
+        raise Refused(f"{STATE} must be a folder of root's, mode 0700")
+    for name in ("logs", "results"):
+        os.makedirs(state(name), mode=0o700, exist_ok=True)
+    handle = open(state("lock"), "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def prune():
+    for name, keep in (("logs", KEEP_LOGS), ("results", KEEP_LOGS)):
+        paths = sorted((os.path.join(state(name), n) for n in os.listdir(state(name))), key=os.path.getmtime)
+        for path in paths[:-keep]:
+            remove(path)
+
+
+def job(identifier, kind, *params):
+    """The service: does it, and leaves the answer for whoever asked, if still there."""
+    held, answer = None, {}
+    try:
+        held = lock()
+        if not held:
+            raise Refused("another plan or run is in progress")
+        prune()
+        answer = {"ok": True, **(plan if kind == "plan" else run)(*params)}
+    except Refused as error:
+        answer = {"ok": False, "error": str(error)}
+        notify(f"preview-apply: {kind} of {params[0][:12]} refused", [str(error)], priority="high", tags="no_entry")
+    except Exception as error:                  # in a run, HALTED stays
+        traceback.print_exc()
+        answer = {"ok": False, "error": f"internal error ({type(error).__name__}): journalctl -u {UNIT}"}
+        notify(f"preview-apply: {kind} of {params[0][:12]} broke", [answer["error"]], priority="urgent",
+               tags="rotating_light")
+    write(state("results", f"{identifier}.json"), json.dumps({"action": kind, "sha": params[0], **answer}))
+    return 0 if answer["ok"] else 1
+
+
+# --- outside the service. The broker's unit can only read the disk: nothing is written here.
+
+def launch(kind, *params):
+    """Runs the job as preview-apply.service and waits for its answer."""
+    identifier = secrets.token_hex(8)
+    done = subprocess.run(
+        [SYSTEMD_RUN, "--quiet", "--wait", "--collect", f"--unit={UNIT}", "--service-type=exec",
+         f"--description=Preview host: {kind} of {params[0][:12]}", f"--property=ImportCredential={OP_TOKEN}",
+         "--property=UMask=0077", "--property=RuntimeMaxSec=2h", "--", *SELF, "_job", identifier, kind, *params],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        env={"PATH": PATH, "LANG": "C.UTF-8"})
+    try:
+        return json.loads(read_trusted(state("results", f"{identifier}.json")))
+    except (FileNotFoundError, ValueError):
+        pass
+    if "already" in done.stderr:
+        error = "another plan or run is in progress"
+    else:
+        error = f"the service left no answer: journalctl -u {UNIT}. {clean(done.stderr, 300)}"
+    return {"ok": False, "action": kind, "sha": params[0], "error": error}
+
+
+def check_params(kind, params):
+    if not SHA.fullmatch(params[0]):
+        raise Refused("the commit must be its full SHA: 40 lowercase hex digits")
+    if kind == "run" and not HASH.fullmatch(params[1]):
+        raise Refused("the plan must be the hash `plan` answered: 64 lowercase hex digits")
+
+
+def broker(name):
+    """One of the broker's actions: the approved request on stdin, JSON on stdout."""
+    kind, wanted = BROKER_ACTIONS[name]
+    try:
+        request = json.loads(sys.stdin.read(65536))
+        params = request["params"]
+        if request["action"] != name or set(params) != set(wanted) or not all(
+                isinstance(value, str) for value in params.values()):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        answer = {"ok": False, "action": kind, "error": f"not a request for {name} with {' and '.join(wanted)}"}
+    else:
+        values = [params[key] for key in wanted]
+        try:
+            check_params(kind, values)
+            answer = launch(kind, *values)
+        except Refused as error:
+            answer = {"ok": False, "action": kind, "error": str(error)}
+    print(json.dumps(answer))
+    return 0 if answer["ok"] else 1
+
+
+def clear():
+    held = lock()
+    if not held:
+        raise Refused("another plan or run is in progress")
+    try:
+        with open(state("HALTED"), encoding="utf-8") as handle:
+            print(handle.read().strip())
+    except FileNotFoundError:
+        print("Not halted: nothing to clear.")
+        return 0
+    remove(state("HALTED"))
+    print("Cleared. The next step is a new plan.")
+    return 0
+
+
+def show(answer):
+    if not answer["ok"]:
+        print(f"preview-apply: {answer['error']}", file=sys.stderr)
+        return 1
+    print(f"{answer['action']} of {answer['sha']}: {answer['count']} changed", *names(answer["changed"], 100), sep="\n")
+    if answer["action"] == "plan":
+        print(f"Flags: {', '.join(answer['flags']) or 'none'}")
+        print(f"The check does not see: {'; '.join(answer['unseen'])} ({answer['skipped']} tasks skipped).",
+              *answer["notes"], f"The diff, root only: {state('logs')}", sep="\n")
+        if answer["runnable"]:
+            print(f"Apply it before {answer['expires']}:\n  sudo preview-apply run {answer['sha']} {answer['plan']}")
+        else:
+            print("`run` refuses it: apply it by hand, near the machine.")
+    return 0
+
+
+def main(argv):
+    name, args = os.path.basename(argv[0]), argv[1:]
+    try:
+        if os.geteuid() != OWNER:
+            raise Refused("run it with sudo")
+        if name in BROKER_ACTIONS and not args:
+            return broker(name)
+        if args == ["clear"]:
+            return clear()
+        if (args[:1], len(args)) in ((["plan"], 2), (["run"], 3)):
+            check_params(args[0], args[1:])
+            return show(launch(*args))
+        if args[:1] == ["_job"] and (args[2:3], len(args)) in ((["plan"], 4), (["run"], 5)):
+            check_params(args[2], args[3:])
+            os.umask(0o077)
+            return job(*args[1:])
+    except Refused as error:
+        print(f"preview-apply: {error}", file=sys.stderr)
+        return 1
+    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
