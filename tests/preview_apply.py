@@ -581,8 +581,9 @@ def test_real_ansible(tmp):
     with open(os.path.join(tmp, "clone/ansible.cfg"), "w") as handle:
         handle.write("[defaults]\n[callback_default]\ndisplay_failed_stderr = yes\n")
     with open(os.path.join(tmp, "ansible-playbook"), "w") as handle:
-        handle.write(f'#!/bin/sh\nexec ansible-playbook -i localhost, -c local "$@" -e folder="{tmp}" -e "{{\\"boom\\": $(cat {tmp}/boom)}}"'
-                     ' --limit localhost\n')
+        # preview-apply says USER=root, and Ansible would put its files in root's home: this test is not root.
+        handle.write(f'#!/bin/sh\nANSIBLE_REMOTE_TMP="{tmp}/remote" exec ansible-playbook -i localhost, -c local "$@"'
+                     f' -e folder="{tmp}" -e "{{\\"boom\\": $(cat {tmp}/boom)}}" --limit localhost\n')
     os.chmod(os.path.join(tmp, "ansible-playbook"), 0o755)
     pa = load()
     pa.STATE, pa.ANSIBLE, pa.HOME, pa.PATH = tmp, os.path.join(tmp, "ansible-playbook"), tmp, os.environ["PATH"]
